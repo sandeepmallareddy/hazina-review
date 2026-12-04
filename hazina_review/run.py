@@ -15,8 +15,10 @@ schema has no business knowing this block exists and would rightly refuse it.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import contextlib
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
@@ -35,7 +37,7 @@ from hazina_review.providers.registry import (
     resolve,
 )
 from hazina_scan import cli as scan
-from hazina_scan import env, fileguard, orchestrator
+from hazina_scan import env, fileguard, notes, orchestrator
 
 #: This tool's own output directory and archive. The bundled scanner's command line writes
 #: `hazina-out` and `hazina-out.zip`; sharing either would let one run remove or overwrite
@@ -50,6 +52,11 @@ MEASURER_VERSION = f"hazina-review@{__version__}"
 
 class Refused(ValueError):
     """The run cannot start as asked, and the message is the whole of why."""
+
+
+class ZipFailed(Exception):
+    """The zip could not be written. The four files of every repository are already on disk;
+    the cause is `__cause__`."""
 
 
 #: The files a review writes into each repository's folder, and packs into the zip.
@@ -233,8 +240,11 @@ def _tell(label: str, message: str) -> None:
     and its newline separately."""
     line = f"{label}: {message}" if label else message
     with _TELLING:
-        sys.stderr.write(line + "\n")
-        sys.stderr.flush()
+        try:
+            sys.stderr.write(line + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass  # the terminal is gone (it was closed): the log and the progress file remain
 
 
 #: Each model lane's own ceiling, in seconds, when the operator names none. Four hours: far
@@ -245,6 +255,10 @@ DEFAULT_LANE_TIMEOUT = 14400
 
 #: How often, in seconds, a repository whose model sessions are still running says so.
 HEARTBEAT_SECONDS = 60
+
+#: A heartbeat that finds the wall clock this far ahead of its interval, in seconds, says the
+#: computer slept.
+SLEEP_GAP_SECONDS = 300
 
 #: Each model lane, and the build check, as the person reading the progress lines knows it.
 LANE_WORDS = {"census": "census", "mining": "task mining", "build": "build check"}
@@ -264,8 +278,19 @@ class _Watch:
     at work. Entered once around the whole repository, and again by the model lanes; only the
     outermost entry starts and stops the heartbeat."""
 
-    def __init__(self, label: str, interval: float, *, provider: str, model, mine_n: int):
+    def __init__(
+        self,
+        label: str,
+        interval: float,
+        *,
+        provider: str,
+        model,
+        mine_n: int,
+        log: support.Log | None = None,
+        folder: str = "",
+    ):
         self.label, self.interval = label, interval
+        self.log, self.folder = log, folder
         self.provider, self.model, self.mine_n = provider, model, mine_n
         self.outcomes: dict[str, dict] = {}
         self.build: dict | None = None
@@ -293,7 +318,22 @@ class _Watch:
             self._beat.join(timeout=2)
 
     def _beating(self) -> None:
+        last_wall = time.time()
         while not self._quiet.wait(self.interval):
+            # The wall clock keeps going while a computer sleeps, and the wait above may not:
+            # a beat that finds the wall clock far past its interval says so, once.
+            wall = time.time()
+            gap = wall - last_wall - self.interval
+            last_wall = wall
+            if gap > SLEEP_GAP_SECONDS and self.log is not None:
+                minutes = round(gap / 60)
+                try:
+                    self.log.write(
+                        f"{self.folder}: the computer seems to have slept for {minutes} min; "
+                        "timings for this repository include that"
+                    )
+                except OSError:
+                    pass  # a log line that cannot be written must not stop the run
             now = time.monotonic()
             with self._lock:
                 running = [
@@ -470,6 +510,17 @@ def review_status(row: dict, material: dict, mined: dict) -> tuple[str, str | No
     return row["status"], row.get("skip_reason")
 
 
+def _empties_or_none(measurement, found, build, log: support.Log | None) -> list:
+    """What the files hold as empty; if working that out fails, none, and the log says only
+    what kind of failure it was. A list that cannot be made must not cost a finished result."""
+    try:
+        return support.empties(measurement, found, build)
+    except Exception as exc:  # noqa: BLE001 -- the list is only a courtesy
+        if log is not None:
+            log.write(f"could not list what was left empty ({type(exc).__name__})")
+        return []
+
+
 def _review_one(
     repo: Path,
     name: str,
@@ -484,6 +535,7 @@ def _review_one(
     mine_timeout: int = DEFAULT_LANE_TIMEOUT,
     heartbeat_seconds: float | None = None,
     build: dict | None = None,
+    log: support.Log | None = None,
 ) -> dict:
     """Review one repository and write its folder. Raises only what must stop the whole run.
 
@@ -521,6 +573,8 @@ def _review_one(
         provider=provider,
         model=model or DEFAULT_MODELS[provider],
         mine_n=mine_n,
+        log=log,
+        folder=name,
     )
     result = {"name": name, "repo": str(repo), "status": None, "error": None, "lanes": {}}
     building = build["build_level"] != "none"
@@ -547,10 +601,12 @@ def _review_one(
         if building:
             watch.begin("build")
 
+    found = notes.Collector()
     try:
         with watch:
             row, measurement = orchestrator.measure(
                 repo,
+                notes_out=found,
                 clock=clock,
                 deadline=deadline,
                 build_level=build["build_level"],
@@ -558,6 +614,7 @@ def _review_one(
                 timeout_build=build["timeout_build"],
                 max_build_projects=build["max_build_projects"],
                 full_attempt_seconds=build["full_attempt_seconds"],
+                no_remote_probe=build["no_remote_probe"],
                 before_build=between_readers_and_build,
                 measurer=MEASURER_VERSION,
                 # What the build check says in the scanner's words is left out: the line
@@ -602,10 +659,22 @@ def _review_one(
     except (ProviderUnavailable, ProviderNotIsolated):
         raise
     except Exception as exc:  # noqa: BLE001 -- one repository, not the run
-        _tell(label, f"FAILED: {type(exc).__name__}: {exc}")
+        # A full disk and too little memory are the machine's, with their own words; the
+        # crash record below is kept for both.
+        failed = support.failure_kind(exc)
+        if failed:
+            _tell(label, support.failure_words(failed))
+        else:
+            _tell(
+                label,
+                f"FAILED: {type(exc).__name__}; details are in {support.LOG_NAME}; "
+                f"send it to {support.SUPPORT_ADDRESS}",
+            )
         return {
             **result,
+            "error_kind": failed,
             "error": f"{type(exc).__name__}: {exc}",
+            "crash": support.crash_record(exc, repo),
             "lanes": watch.outcomes,
             "build": watch.build,
         }
@@ -620,10 +689,13 @@ def _review_one(
         **result,
         "status": row.get("status"),
         "skip_reason": row.get("skip_reason"),
+        "real_repo_name": row.get("real_repo_name"),
         "mining": mined,
         "material": material,
         "written": written,
         "no_turn": skipped,
+        "notes": found.items(),
+        "empties": _empties_or_none(measurement, found.items(), build, log),
         "lanes": watch.outcomes,
         "build": watch.build,
     }
@@ -653,6 +725,7 @@ def check_limits(
     full_attempt_seconds: int = orchestrator.DEFAULT_FULL_ATTEMPT_SECONDS,
     timeout_build: int = orchestrator.DEFAULT_TIMEOUT_BUILD,
     max_build_projects: int = orchestrator.DEFAULT_MAX_BUILD_PROJECTS,
+    no_remote_probe: bool = False,
 ):
     """Raise `Refused` when a limit the operator gave cannot bound a run.
 
@@ -677,6 +750,48 @@ def check_limits(
             raise Refused(f"{_BUILD_FLAGS[name]} must be a positive whole number")
 
 
+@contextlib.contextmanager
+def _stop_on_signals(caught: dict):
+    """While a run is going, SIGINT (Ctrl-C), SIGTERM and SIGHUP (the terminal was closed) end
+    the run the same way: they raise `KeyboardInterrupt` in the main thread, where the
+    repository loop already saves its progress and says how to resume. The name of SIGTERM or
+    SIGHUP goes in `caught["signal"]`; Ctrl-C is left to say "Ctrl-C". The earlier handlers
+    come back afterwards. A handler can only be set from the main thread, so anywhere else
+    this does nothing, and a platform without SIGHUP just has the others."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def stop(number, frame):
+        name = None if number == signal.SIGINT else signal.Signals(number).name
+        if caught.get("defer"):
+            # A repository's work is done and is being written down. The result is kept; the
+            # run stops once it is saved.
+            caught["pending"] = name or "Ctrl-C"
+            return
+        if name:
+            caught["signal"] = name
+        # Each model session runs in a session of its own, so no signal sent to us, not even a
+        # terminal's Ctrl-C, reaches it. The commands this run started are ended here, or the
+        # run would wait for them. Only commands this run started: never a process group of
+        # ours.
+        env.end_children()
+        raise KeyboardInterrupt
+
+    wanted = [signal.SIGINT, signal.SIGTERM] + (
+        [signal.SIGHUP] if hasattr(signal, "SIGHUP") else []
+    )
+    before = {}
+    try:
+        for number in wanted:
+            before[number] = signal.signal(number, stop)
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+        env.allow_children()
+
+
 def _settle(record: support.Repo, result: dict) -> str | None:
     """Record how one repository ended, and return the stop kind when the batch must stop.
 
@@ -690,7 +805,10 @@ def _settle(record: support.Repo, result: dict) -> str | None:
     kinds = [lanes[name].get("kind") for name in ("census", "mining") if name in lanes]
     stop = next((kind for kind in kinds if kind in support.STOP_KINDS), None)
     if result["error"] is not None:
-        record.state, record.kind, record.packed = support.INCOMPLETE, stop or support.ERROR, False
+        failed = result.get("error_kind")
+        stop = stop or (failed if failed in support.STOP_KINDS else None)
+        record.state, record.packed = support.INCOMPLETE, False
+        record.kind = stop or failed or support.ERROR
         return stop
     if result["status"] == "measured":
         record.state, record.kind, record.packed = support.DONE, None, True
@@ -700,6 +818,31 @@ def _settle(record: support.Repo, result: dict) -> str | None:
     named = named or "unknown"
     record.state, record.kind, record.packed = support.INCOMPLETE, named, stop is None
     return stop
+
+
+#: How many empties a repository's result shows on the screen before it points to the log.
+EMPTIES_SHOWN = 5
+
+
+def _report_empties(log: support.Log, label: str, record: support.Repo, result: dict | None):
+    """Log every empty and note of one repository. The screen gets the first few the operator
+    did not choose; the rest are in the log. Fixed words only: no path, no file name."""
+    result = result or {}
+    for note in result.get("notes") or []:
+        if note.level == notes.INFO:
+            log.write(f"{record.folder}: note: {note.sentence}")
+    unchosen = []
+    for empty in result.get("empties") or []:
+        if empty.chosen:
+            log.write(f"{record.folder}: left empty by your choice: {empty.what}")
+        else:
+            log.write(f"{record.folder}: left empty: {empty.what} ({empty.why})")
+            if not empty.quiet:
+                unchosen.append(empty)
+    for empty in unchosen[:EMPTIES_SHOWN]:
+        _tell(label, f"left empty: {empty.what} ({empty.why})")
+    if len(unchosen) > EMPTIES_SHOWN:
+        _tell(label, f"the rest are in {support.LOG_NAME}")
 
 
 def _log_repository(log: support.Log, record: support.Repo, result: dict | None) -> None:
@@ -730,6 +873,8 @@ def _log_repository(log: support.Log, record: support.Repo, result: dict | None)
         log.write(f"{record.folder}: no session was started: {result['no_turn']}")
     if result and result.get("error"):
         log.write(f"{record.folder}: this tool failed: {result['error'].split(':')[0]}")
+        for line in result.get("crash") or []:
+            log.write(f"{record.folder}: {line}")
     kind = f" ({record.kind})" if record.kind else ""
     log.write(f"{record.folder}: finished: {record.state}{kind}")
 
@@ -803,131 +948,231 @@ def review_all(
             if not scan.is_git_repo(Path(record.path)):
                 raise Refused(f"not a git repository: {record.path}")
         _safe_to_write(out_dir, [Path(r.path) for r in present], [r.folder for r in present])
-    # An earlier version kept raw answers beside the results. They are removed before this run
-    # writes anything, so a reused output directory holds only what this version writes.
-    _remove_old_local_files(out_dir)
-    try:
-        log = support.Log(out_dir)
-    except ValueError as refused:
-        raise Refused(str(refused)) from None
-    out_dir.mkdir(parents=True, exist_ok=True)
-    options = {
-        "provider": provider,
-        "model": model,
-        "budget_seconds": budget_seconds,
-        "mine_n": mine_n,
-        "census_timeout": census_timeout,
-        "mine_timeout": mine_timeout,
-        **build,
-    }
-    progress = support.Progress(out_dir, options, records)
-    log.begin(
-        resumed=resume is not None,
-        provider=provider,
-        executable=executable,
-        options=options,
-        out_dir=out_dir,
-        repos=records,
-        checklist=checklist,
-    )
-    if skipped_folders:
-        log.write(f"skipped, not git repositories: {', '.join(skipped_folders)}")
-    progress.save()
-
-    results: list[dict] = []
-    stopped = stop_kind = stop_detail = None
-    total = len(records)
-    for position, record in enumerate(records, 1):
-        if record.state == support.DONE:
-            continue
-        label = f"[{position}/{total}] {record.folder}"
-        if not Path(record.path).is_dir():
-            record.state, record.kind, record.packed = support.NOT_STARTED, support.GONE, False
-            _tell(
-                label,
-                f"skipped: its folder {record.path} is no longer there. Put it back and "
-                "resume again to review it.",
-            )
-            log.write(f"{record.folder}: skipped: its folder is no longer there")
-            progress.save()
-            continue
-        _tell(label, "starting")
-        log.write(f"{record.folder}: started")
-        result = None
+    # One run at a time in the folder, from before anything in it is changed or logged to after
+    # the zip is written. Released on Ctrl-C, signals and crashes too.
+    with support.lock(out_dir):
+        # An earlier version kept raw answers beside the results. They are removed before this run
+        # writes anything, so a reused output directory holds only what this version writes.
+        _remove_old_local_files(out_dir)
         try:
-            result = _review_one(
-                Path(record.path),
-                record.folder,
-                out_dir,
-                label=label,
-                provider=provider,
-                model=model,
-                budget_seconds=budget_seconds,
-                mine_n=mine_n,
-                census_timeout=census_timeout,
-                mine_timeout=mine_timeout,
-                heartbeat_seconds=heartbeat_seconds,
-                build=build,
-            )
-        except (ProviderUnavailable, ProviderNotIsolated) as stop:
-            # The command was there when the run began and is not now, or no longer offers
-            # what it must. Nothing more can be done with it on this machine.
-            isolated = isinstance(stop, ProviderNotIsolated)
-            stopped, stop_kind = stop, support.NOT_ISOLATED if isolated else "cli_missing"
-            stop_detail = str(stop)
-            record.state, record.kind, record.packed = support.INCOMPLETE, stop_kind, False
-        except KeyboardInterrupt:
-            stopped = stop_kind = support.INTERRUPTED
-            record.state, record.kind, record.packed = support.INCOMPLETE, stop_kind, False
-            _tell(label, "stopped with Ctrl-C")
-        else:
-            results.append(result)
-            stop_kind = _settle(record, result)
-            stopped = stop_kind
-        _log_repository(log, record, result)
+            log = support.Log(out_dir)
+        except ValueError as refused:
+            raise Refused(str(refused)) from None
+        out_dir.mkdir(parents=True, exist_ok=True)
+        options = {
+            "provider": provider,
+            "model": model,
+            "budget_seconds": budget_seconds,
+            "mine_n": mine_n,
+            "census_timeout": census_timeout,
+            "mine_timeout": mine_timeout,
+            **build,
+        }
+        progress = support.Progress(out_dir, options, records)
+        log.begin(
+            resumed=resume is not None,
+            provider=provider,
+            executable=executable,
+            options=options,
+            out_dir=out_dir,
+            repos=records,
+            checklist=checklist,
+        )
+        if skipped_folders:
+            log.write(f"skipped, not git repositories: {', '.join(skipped_folders)}")
         progress.save()
-        if stop_kind is not None:
-            break
 
-    # Each folder goes into the zip under the name it has on disk, at the top of the archive.
-    entries = [
-        (r.folder, r.folder)
-        for r in records
-        if r.packed and all((out_dir / r.folder / name).is_file() for name in OUTPUT_FILES)
-    ]
-    try:
-        packed = (
-            scan.write_zip(
-                out_dir, entries, filenames=OUTPUT_FILES, top_folder=False, zip_name=ZIP_NAME
+        results: list[dict] = []
+        stopped = stop_kind = stop_detail = None
+        total = len(records)
+        caught: dict = {}
+        current: support.Repo | None = None  # the one repository being reviewed right now
+        with _stop_on_signals(caught):
+            try:
+                for position, record in enumerate(records, 1):
+                    current = None
+                    if record.state == support.DONE:
+                        continue
+                    label = f"[{position}/{total}] {record.folder}"
+                    if not Path(record.path).is_dir():
+                        record.state, record.kind, record.packed = (
+                            support.NOT_STARTED,
+                            support.GONE,
+                            False,
+                        )
+                        _tell(
+                            label,
+                            f"skipped: its folder {record.path} is no longer there. Put it "
+                            "back and resume again to review it.",
+                        )
+                        log.write(f"{record.folder}: skipped: its folder is no longer there")
+                        progress.save()
+                        continue
+                    if record.state == support.STARTED:
+                        # A run killed from outside cannot log itself; this is what it left.
+                        log.write(
+                            f"{record.folder}: the last run stopped without finishing "
+                            f"{record.folder}, possibly killed by the system"
+                        )
+                    if record.state == support.STARTED and record.started_count >= 2:
+                        record.state, record.kind, record.packed = (
+                            support.INCOMPLETE,
+                            support.KILLED,
+                            False,
+                        )
+                    if record.state == support.INCOMPLETE and record.kind == support.KILLED:
+                        # Never loop on a repository that takes the run down with it.
+                        _tell(
+                            label,
+                            "skipped: two runs stopped without finishing it, possibly killed "
+                            "by the system. Run it alone with --build discover.",
+                        )
+                        log.write(f"{record.folder}: skipped: stopped without finishing twice")
+                        progress.save()
+                        continue
+                    _tell(label, "starting")
+                    log.write(f"{record.folder}: started")
+                    result = None
+                    current = record
+                    try:
+                        record.state, record.started_count = (
+                            support.STARTED,
+                            record.started_count + 1,
+                        )
+                        progress.save()
+                        result = _review_one(
+                            Path(record.path),
+                            record.folder,
+                            out_dir,
+                            label=label,
+                            provider=provider,
+                            model=model,
+                            budget_seconds=budget_seconds,
+                            mine_n=mine_n,
+                            census_timeout=census_timeout,
+                            mine_timeout=mine_timeout,
+                            heartbeat_seconds=heartbeat_seconds,
+                            build=build,
+                            log=log,
+                        )
+                        # From here the finished work is kept, whatever signal comes.
+                        caught["defer"] = True
+                    except (ProviderUnavailable, ProviderNotIsolated) as stop:
+                        # The command was there when the run began and is not now, or no longer
+                        # offers what it must. Nothing more can be done with it on this machine.
+                        isolated = isinstance(stop, ProviderNotIsolated)
+                        stopped, stop_kind = (
+                            stop,
+                            support.NOT_ISOLATED if isolated else "cli_missing",
+                        )
+                        stop_detail = str(stop)
+                        record.state, record.kind, record.packed = (
+                            support.INCOMPLETE,
+                            stop_kind,
+                            False,
+                        )
+                    except KeyboardInterrupt:
+                        if result is None:
+                            stopped = stop_kind = support.INTERRUPTED
+                            record.state, record.kind = support.INCOMPLETE, stop_kind
+                            record.packed = False
+                            if caught.get("signal"):
+                                _tell(
+                                    label,
+                                    f"stopped: the run was asked to stop ({caught['signal']})",
+                                )
+                                log.write(f"{record.folder}: stopped by {caught['signal']}")
+                            else:
+                                _tell(label, "stopped with Ctrl-C")
+                        else:
+                            # It came after the review ended and before this was noted: the
+                            # finished result is kept, and the run stops after saving it.
+                            caught["defer"] = True
+                            caught["pending"] = caught.get("signal") or "Ctrl-C"
+                            results.append(result)
+                            stop_kind = _settle(record, result)
+                            stopped = stop_kind
+                    else:
+                        results.append(result)
+                        stop_kind = _settle(record, result)
+                        stopped = stop_kind
+                    record.started_count = 0
+                    _log_repository(log, record, result)
+                    _report_empties(log, label, record, result)
+                    progress.save()
+                    caught["defer"] = False
+                    if stop_kind is None and caught.get("pending"):
+                        stopped = stop_kind = support.INTERRUPTED
+                        _tell(label, f"stopped: the run was asked to stop ({caught['pending']})")
+                        log.write(f"{record.folder}: stopped by {caught['pending']}")
+                    current = None
+                    if stop_kind is not None:
+                        break
+            except KeyboardInterrupt:
+                # A signal in a stretch where a repository was only being written down: that
+                # one was not finished, and says so. Another repository's earlier record stays.
+                stopped = stop_kind = support.INTERRUPTED
+                if current is not None and current.state == support.STARTED:
+                    current.state, current.kind = support.INCOMPLETE, support.INTERRUPTED
+                    current.packed, current.started_count = False, 0
+                _tell("", "stopped with Ctrl-C")
+                progress.save()
+            except Exception:
+                # The crash stays the one path (the command line writes its record). On the way
+                # out the repository is not left as begun, so a crash here is not counted as
+                # the machine killing it.
+                if current is not None and current.state == support.STARTED:
+                    current.state, current.kind = support.INCOMPLETE, support.ERROR
+                    current.packed, current.started_count = False, 0
+                    try:
+                        progress.save()
+                    except Exception:  # noqa: BLE001 -- the original crash is what matters
+                        pass
+                raise
+
+        # Each folder goes into the zip under the name it has on disk, at the top of the archive.
+        entries = [
+            (r.folder, r.folder)
+            for r in records
+            if r.packed and all((out_dir / r.folder / name).is_file() for name in OUTPUT_FILES)
+        ]
+        try:
+            packed = (
+                scan.write_zip(
+                    out_dir, entries, filenames=OUTPUT_FILES, top_folder=False, zip_name=ZIP_NAME
+                )
+                if entries
+                else None
             )
-            if entries
-            else None
-        )
-    except fileguard.UnsafeOutput as refused:
-        raise Refused(str(refused)) from None
-    progress.stopped = stop_kind
-    progress.save()
-    log.write(f"stopped: {stop_kind}" if stop_kind else "finished")
-    for record in records:
-        log.write(
-            f"summary: {record.folder}: {record.state}"
-            + (f" ({record.kind})" if record.kind and record.state != support.DONE else "")
-        )
-    if packed is not None:
-        log.write(f"zip: {packed} holds {len(entries)} of {total} repositories")
-    return {
-        "results": results,
-        "zip": packed,
-        "asked": total,
-        "stopped": stopped,
-        "stop_kind": stop_kind,
-        "stop_detail": stop_detail,
-        "repos": records,
-        "out_dir": out_dir,
-        "provider": provider,
-        "model": model,
-        "log": log.path,
-    }
+        except fileguard.UnsafeOutput as refused:
+            raise Refused(str(refused)) from None
+        except Exception as crash:  # noqa: BLE001 -- said by the command line, with the files' place
+            raise ZipFailed from crash
+        progress.stopped = stop_kind
+        progress.save()
+        log.write(f"stopped: {stop_kind}" if stop_kind else "finished")
+        if stop_kind:
+            log.write(f"to carry on, run: {support.resume_command(out_dir)}")
+        for record in records:
+            log.write(
+                f"summary: {record.folder}: {record.state}"
+                + (f" ({record.kind})" if record.kind and record.state != support.DONE else "")
+            )
+        if packed is not None:
+            log.write(f"zip: {packed} holds {len(entries)} of {total} repositories")
+        return {
+            "results": results,
+            "zip": packed,
+            "asked": total,
+            "stopped": stopped,
+            "stop_kind": stop_kind,
+            "stop_detail": stop_detail,
+            "repos": records,
+            "out_dir": out_dir,
+            "provider": provider,
+            "model": model,
+            "log": log.path,
+        }
 
 
 def review(

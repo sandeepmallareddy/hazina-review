@@ -496,6 +496,15 @@ MODEL_ID = Token("tool id", r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}")
 REPO_FULL_NAME = Token(
     "repository name", r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,99}){0,3}"
 )
+# What the row's `real_repo_name` may hold: `owner/name`, or a folder name as the output
+# folders carry it -- text that starts with a letter or digit (so a spreadsheet cannot read it
+# as a formula) and holds no slash, backslash, control, bidirectional or zero-width character,
+# up to 100 characters.
+REPO_ROW_NAME = Token(
+    "repository name",
+    REPO_FULL_NAME.pattern.pattern
+    + r"|[^\W_](?:[^\x00-\x1f\x7f-\x9f/\\\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]){0,99}",
+)
 # A third party's name -- specifically the company that owns the repository, as opposed to
 # the operator running this tool. This is the second deliberate carve-out from the general
 # no-identity rule, bounded with the same token pattern used for REPO_FULL_NAME; see
@@ -674,6 +683,18 @@ _TREE = Object(
     }
 )
 
+#: Why a pull-request count is absent. A closed set: a value outside it stops the run.
+PR_PROBE_REASONS = frozenset(
+    {
+        "no_remote",
+        "ls_remote_timeout",
+        "ls_remote_failed",
+        "ls_remote_refused",
+        "no_pr_refs_published",
+        "disabled_by_flag",
+    }
+)
+
 _GIT = Object(
     {
         "head_sha": OMITTED(_NO_HASHES),
@@ -693,6 +714,16 @@ _GIT = Object(
         "bot_authors": NUMBER,
         "bot_commit_count": NUMBER,
         "bot_commit_ratio": NUMBER,
+        # Counts only. No ref name is kept; `available` false with a reason is an answer
+        # in its own right and is never a zero.
+        "pull_requests": Object(
+            {
+                "available": BOOL,
+                "reason": Enum("pr probe outcome", PR_PROBE_REASONS),
+                "host_style": Enum("repository host", {"github", "gitlab", "bitbucket"}),
+                "total": NUMBER,
+            }
+        ),
         "conventional_rate_last_200": NUMBER,
         "tag_count": NUMBER,
         "semver_tag_count": NUMBER,
@@ -748,6 +779,104 @@ _STRUCTURE = Object(
         "structure_unknown_exts": NOT_COLLECTED(None, _NO_PATHS),
         "structure_agentic_languages": NOT_COLLECTED(None, _NO_PATHS),
         "structure_agentic_note": SENTENCE,
+    }
+)
+
+_SOURCING = Object(
+    {
+        "history_shallow": BOOL,
+        "history_single_commit": BOOL,
+        "ai_authored_commit_count": NUMBER,
+        "ai_authored_commit_share": NUMBER,
+        "ai_coauthored_commit_count": NUMBER,
+        "ai_agent_commit_count": NUMBER,
+        "pr_merged_count": NUMBER,
+        "loc_blamed": NUMBER,
+        "loc_written_since_2025_02": NUMBER,
+        "loc_written_since_2025_02_share": NUMBER,
+        "loc_age_complete": BOOL,
+        "seeded_database": BOOL,
+        "seed_file_count": NUMBER,
+        "loc_first_party": NUMBER,
+        "loc_third_party": NUMBER,
+        "loc_generated": NUMBER,
+    }
+)
+
+_EXTENDED = Object(
+    {
+        "loc_written_before_2022_12": NUMBER,
+        "loc_written_before_2022_12_share": NUMBER,
+        "root_commit_digests": ListOf(Token("root digest", r"[0-9a-f]{16}")),
+        "public_on_host": BOOL,
+        "fork_of_public": BOOL,
+        "public_probe_reason": Enum(
+            "public probe reason", {"unreachable", "disabled_by_flag", "not_github"}
+        ),
+        "secret_findings_head": NUMBER,
+        "secret_findings_history": NUMBER,
+        "secret_blobs_history": NUMBER,
+        "binary_blobs_history": NUMBER,
+        "binary_bytes_history": NUMBER,
+        "binary_bytes_head": NUMBER,
+        "largest_blob_bytes": NUMBER,
+        "objects_complete": BOOL,
+        "objects_reason": Enum(
+            "objects reason", {"budget", "shallow", "not_a_repo", "git_failed", "partial_clone"}
+        ),
+        "ticket_ref_commit_count": NUMBER,
+        "ticket_ref_commit_share": NUMBER,
+        "has_client": BOOL,
+        "has_server": BOOL,
+        "has_infra": BOOL,
+        "app_layer_count": NUMBER,
+        "license_present": BOOL,
+        "license_family": Enum(
+            "licence family",
+            {"permissive", "weak_copyleft", "strong_copyleft", "proprietary", "other"},
+        ),
+        "copyleft_dependency_count": NUMBER,
+        "strong_copyleft_dependency_count": NUMBER,
+        "copyleft_conflict": BOOL,
+        "bus_factor": NUMBER,
+        "top_author_commit_share": NUMBER,
+        "vuln_audit_tool": Enum("audit tool", {"npm", "pnpm", "yarn", "composer", "pip-audit"}),
+        "vuln_critical": NUMBER,
+        "vuln_high": NUMBER,
+        "vuln_total": NUMBER,
+        "vuln_audit_reason": Enum(
+            "audit reason",
+            {
+                "budget",
+                "disabled_by_flag",
+                "failed",
+                "no_lockfile",
+                "not_installed",
+                "tool_missing",
+            },
+        ),
+    }
+)
+
+#: Every field of the extended block, in declaration order.
+EXTENDED_FIELDS = tuple(_EXTENDED.fields)
+
+_AUTHENTICITY = Object(
+    {
+        "files_scanned": NUMBER,
+        "comment_ratio_median": NUMBER,
+        "comment_length_mean": NUMBER,
+        "comment_outlier_files": NUMBER,
+        "restating_hits": NUMBER,
+        "unevidenced_claim_hits": NUMBER,
+        "llm_marker_hits": NUMBER,
+        "generated_marker_hits": NUMBER,
+        "mock_assertion_count": NUMBER,
+        "real_assertion_count": NUMBER,
+        "explicit_ai_coauthor_ratio": NUMBER,
+        "top_contributor_share": NUMBER,
+        "reachable_to_head_ratio": NUMBER,
+        "initial_commit_share": NUMBER,
     }
 )
 
@@ -828,6 +957,14 @@ _BUILD = Object(
         ),
         "repo_intrinsic_failure": BOOL,
         "timed_out": BOOL,
+        # Counts taken from the suite itself at the full build level, and their ratio; null at
+        # the cheaper level and whenever no suite ran. The collected count holds at either level.
+        "tests_passed": NUMBER,
+        "tests_failed": NUMBER,
+        "test_pass_rate": NUMBER,
+        "tests_collected": NUMBER,
+        # Which kind of machine the build verdict describes.
+        "build_host_os": Enum("build host os", {"linux", "darwin", "windows"}, unknown="other"),
         "coverage_pct": NUMBER,
         "coverage_method": OWN_PROSE,
         "coverage_unsupported_reason": OWN_PROSE,
@@ -918,8 +1055,11 @@ _MEASUREMENT = Object(
             {
                 "structure": _STRUCTURE,
                 "history": _HISTORY,
+                "authenticity": _AUTHENTICITY,
+                "sourcing": _SOURCING,
                 # None still passes, and is what a run with the check switched off writes.
                 "build": _BUILD,
+                "extended": _EXTENDED,
             }
         ),
     }
@@ -931,7 +1071,8 @@ _CODEBASE_REPOS = Object(
         "codebase_id": NOT_COLLECTED(None, _PLATFORM_ASSIGNED),
         "service_id": NOT_COLLECTED(None, _PLATFORM_ASSIGNED),
         "repo_digest": DIGEST,
-        "real_repo_name": NOT_COLLECTED(None, _NO_IDENTITY),
+        # `owner/name` from the remote, else the folder's name; null when neither is a token.
+        "real_repo_name": REPO_ROW_NAME,
         "fake_repo_name": HANDLE,
         # `partial` earns its place. Were a row to report `measured` after a check had died,
         # it would be asserting a completeness the run never achieved, leaving the explanation

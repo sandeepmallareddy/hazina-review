@@ -1,0 +1,4 @@
+{"value": "pkg-a", "children": {"ID": 1, "Issue": "x", "Severity": "critical"}}
+{"value": "pkg-b", "children": {"ID": 2, "Issue": "x", "Severity": "high"}}
+{"value": "pkg-c", "children": {"ID": 3, "Issue": "x", "Severity": "high"}}
+{"value": "pkg-d", "children": {"ID": 4, "Issue": "x", "Severity": "low"}}

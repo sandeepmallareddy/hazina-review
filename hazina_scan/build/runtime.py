@@ -277,7 +277,7 @@ def _text(path: Path, cap: int = 200_000) -> str:
     Every path read here is a file directly under a project root, so the file itself being a
     regular one -- not a link, not a pipe -- is what keeps the read inside the repository.
     """
-    return fileguard.read_text(path, None, cap)
+    return fileguard.read_text(path, None, cap, encoding="utf-8")
 
 
 def _first_line(path: Path) -> str | None:
@@ -626,6 +626,7 @@ def _probe_version(
             domain=env_mod.BUILD,
             env=dict(env),
             timeout=_PROBE_TIMEOUT,
+            encoding="utf-8",
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -774,7 +775,12 @@ def _default_of(lane: str, pool: list[Candidate], env: dict) -> Candidate | None
 
 
 def resolve(
-    root: Path, env: dict, *, allow_home: bool = False, lanes: tuple[str, ...] | None = None
+    root: Path,
+    env: dict,
+    *,
+    allow_home: bool = False,
+    lanes: tuple[str, ...] | None = None,
+    cache: dict[str, list[Candidate]] | None = None,
 ) -> Plan:
     """Match `root`'s declared runtime versions against what this host has installed.
 
@@ -782,6 +788,8 @@ def resolve(
     the search to those families, so a caller that only cares about Node does not pay to
     enumerate every JDK on the machine. `allow_home` controls whether a runtime living under
     the operator's own home directory may be selected; this tool always leaves it False.
+    `cache`, when given, holds each lane's installs once found, so a caller resolving many
+    roots against one environment searches each lane once rather than once per root.
     """
     plan = Plan()
     budget = [_MAX_PROBES]
@@ -789,7 +797,12 @@ def resolve(
         lane = declaration["lane"]
         if lanes is not None and lane not in lanes:
             continue
-        every = candidates(lane, env, budget)
+        if cache is not None and lane in cache:
+            every = cache[lane]
+        else:
+            every = candidates(lane, env, budget)
+            if cache is not None:
+                cache[lane] = every
         pool = [c for c in every if allow_home or not c.under_home]
         default = _default_of(lane, pool, env)
         chosen = _choose(declaration["windows"], pool, default)

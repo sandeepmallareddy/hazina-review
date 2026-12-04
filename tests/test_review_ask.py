@@ -320,3 +320,38 @@ def test_shell_true_appears_nowhere_in_the_providers_package():
     package = Path(ask_mod.__file__).parent
     for source in package.glob("*.py"):
         assert "shell=True" not in source.read_text()
+
+
+def test_the_tool_set_is_pinned_right_after_the_grant_and_prompts_are_denied(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, _done(""))
+    monkeypatch.setattr(ask_mod, "isolation_flags", lambda p, e: list(registry._known(p).isolation))
+    ask_mod.ask(FIRST, "m", "p", tmp_path, [], timeout=5)
+    argv = seen["argv"]
+    start = argv.index("--allowedTools")
+    assert argv[start : start + 4] == [
+        "--allowedTools",
+        "Read Grep Glob",
+        "--tools",
+        "Read,Grep,Glob",
+    ]
+    joined = " ".join(argv)
+    assert "--permission-mode dontAsk" in joined
+
+
+def test_both_model_lanes_start_their_turns_through_this_one_function():
+    from hazina_review.lanes import census, mining
+
+    assert census.ask is ask_mod.ask and mining.ask is ask_mod.ask
+
+
+def test_a_turn_is_decoded_as_utf_8(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, _done(""))
+    ask_mod.ask(FIRST, None, "p", tmp_path, [], timeout=5)
+    assert seen["encoding"] == "utf-8"
+
+
+def test_a_failed_turn_with_an_empty_stderr_says_why_from_the_envelope():
+    envelope = json.dumps({"result": " Your plan has run out. "})
+    assert ask_mod.refusal(FIRST, envelope) == "Your plan has run out."
+    assert ask_mod.refusal(FIRST, "  plain words ") == "plain words"
+    assert ask_mod.refusal(FIRST, None) == ""

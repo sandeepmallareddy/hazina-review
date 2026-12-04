@@ -114,3 +114,13 @@ def test_a_number_bounded_on_one_side_is_open_on_the_other():
     with pytest.raises(schema.EmissionRefused):
         count.apply(-0.1, "count")
     assert schema.NUMBER.apply(-5, "anything") == -5
+
+
+def test_build_host_os_folds_an_unknown_system_to_other():
+    block = {"probe": "build", "build_host_os": "sunos"}
+    out = schema.enforce("measurement", {"ext_signals": {"build": block}})
+    assert out["ext_signals"]["build"]["build_host_os"] == "other"
+    for name in ("linux", "darwin", "windows"):
+        block = {"probe": "build", "build_host_os": name}
+        out = schema.enforce("measurement", {"ext_signals": {"build": block}})
+        assert out["ext_signals"]["build"]["build_host_os"] == name

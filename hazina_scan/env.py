@@ -23,6 +23,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -212,6 +213,7 @@ def run(
     input_text: str | None = None,
     capture_output: bool = True,
     home: Path | str | None = None,
+    encoding: str | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a fixed argument list in a trust domain, and take its descendants down with it.
 
@@ -219,13 +221,15 @@ def run(
     and a timeout can signal all of them at once. When the timeout fires the group is killed and
     whatever output had already been captured comes back on the `TimeoutExpired` that is raised,
     after a drain that is itself bounded: the call returns at roughly `timeout` plus
-    `POST_KILL_GRACE_SECONDS` no matter what escaped.
+    `POST_KILL_GRACE_SECONDS` no matter what escaped. An interrupt (Ctrl-C) during the wait ends
+    the group the same way, then goes on.
     """
     child_env = env if env is not None else build_env(domain=domain, home=home)
     options: dict = {
         "cwd": None if cwd is None else str(cwd),
         "env": child_env,
         "text": True,
+        "encoding": encoding,
         "errors": "replace",
         "shell": False,
         "stdout": subprocess.PIPE if capture_output else None,
@@ -237,14 +241,73 @@ def run(
     else:
         options["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
-    proc = subprocess.Popen(argv, **options)
+    with _CHILDREN_LOCK:
+        if _REFUSING_CHILDREN:
+            raise OSError("the run is stopping, so no new command is started")
+        proc = subprocess.Popen(argv, **options)
+        _CHILDREN.add(proc)
     try:
         out, err = proc.communicate(input=input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
         out, err = _drain(proc)
         raise subprocess.TimeoutExpired(argv, timeout or 0, output=out, stderr=err) from None
+    except BaseException:
+        # Ctrl-C (or anything else) cut the wait short: the child has a session of its own, so
+        # the terminal's signal never reached it. End its group before the error goes on, unless
+        # it was already reaped (its pid, and group, may belong to someone else by now).
+        if proc.returncode is None:
+            _kill_group(proc)
+        _drain(proc)
+        raise
+    finally:
+        with _CHILDREN_LOCK:
+            _CHILDREN.discard(proc)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+#: The commands this process started through `run` and that have not ended yet. Only these are
+#: ever ended by `end_children`: never a process group of ours, never a process we did not start.
+_CHILDREN: set[subprocess.Popen] = set()
+_CHILDREN_LOCK = threading.RLock()  # re-entrant: a signal handler may run inside `run`
+_REFUSING_CHILDREN = False
+
+
+def end_children(grace: float = 2.0) -> None:
+    """End every command `run` has started and not seen end: a polite stop first, then, for
+    any still there after `grace` seconds, the outright kill. Each command has a session of its
+    own (see `run`), so what it spawned goes with it. From then on `run` starts nothing, until
+    `allow_children`. Never raises."""
+    global _REFUSING_CHILDREN
+    with _CHILDREN_LOCK:
+        _REFUSING_CHILDREN = True
+        live = [proc for proc in _CHILDREN if proc.poll() is None]
+    for proc in live:
+        try:
+            if os.name == "posix":
+                group = os.getpgid(proc.pid)
+                if group != os.getpgrp():  # never our own group
+                    os.killpg(group, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    for proc in live:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    for proc in live:
+        if proc.poll() is None:
+            _kill_group(proc)
+
+
+def allow_children() -> None:
+    """Let `run` start commands again, after `end_children`."""
+    global _REFUSING_CHILDREN
+    with _CHILDREN_LOCK:
+        _REFUSING_CHILDREN = False
 
 
 def _decoded(value) -> str | None:
@@ -394,6 +457,7 @@ def run_git(repo: Path, *args: str, timeout: int = 600, quotepath_false: bool = 
             git_argv(repo, *args, quotepath_false=quotepath_false),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=timeout,
             shell=False,

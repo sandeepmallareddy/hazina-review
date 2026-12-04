@@ -1,0 +1,1 @@
+{"advisories": {"vendor/a": [{"severity": "critical"}, {"severity": "high"}], "vendor/b": [{"severity": "high"}, {"severity": "medium"}, {}]}, "abandoned": {}}

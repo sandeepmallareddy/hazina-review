@@ -11,9 +11,9 @@ The few that ARE about it say so, and ask for the cheaper level.
 Output folders ON DISK are named after each repository's own local directory name --
 friendly, so an operator can find `<out>/myrepo/` without a lookup table. Inside
 `hazina-out.zip`, the very same folder is packed under its anonymous, content-derived
-handle (`repo-<hex>`, from the row's `fake_repo_name`) instead, so no local directory
-name ever leaves the machine. `INDEX.local.txt` is the one file that records both names
-side by side, and it never travels with the zip.
+handle (`repo-<hex>`, from the row's `fake_repo_name`) instead, so the zip's folder names are
+digests; the repository's row does carry its name. `INDEX.local.txt` is the one file that
+records both names side by side, and it never travels with the zip.
 """
 
 from __future__ import annotations
@@ -305,7 +305,7 @@ def test_output_names_are_unique_and_leave_unclashing_names_alone():
     assert names == ["api", "api-4", "api-2", "web", "api-5", "api-3"]
 
 
-def test_the_local_directory_name_never_appears_in_the_zip(repo_builder, tmp_path):
+def test_the_zip_folders_are_digests_and_only_the_row_names_the_repository(repo_builder, tmp_path):
     files = {"a.py": "x = 1\n"}
     repo = repo_builder(files, name="acme-secret-billing")
     out = tmp_path / "out"
@@ -315,8 +315,10 @@ def test_the_local_directory_name_never_appears_in_the_zip(repo_builder, tmp_pat
     assert (out / "acme-secret-billing" / "measurement.json").exists()
     with zipfile.ZipFile(tmp_path / "hazina-out.zip") as zf:
         assert not any(b"acme-secret-billing" in n.encode() for n in zf.namelist())
+        # The row now names the repository (owner decision, 2026-12-04); nothing else does.
         for member in zf.namelist():
-            assert b"acme-secret-billing" not in zf.read(member)
+            if not member.endswith(("codebase_repos.json", "codebase_repos.csv")):
+                assert b"acme-secret-billing" not in zf.read(member)
 
 
 # --------------------------------------------------------------------------
@@ -602,3 +604,26 @@ def test_no_file_following_the_local_only_convention_enters_the_zip(tmp_path):
         (out / "demo" / name).write_text("x")
     with zipfile.ZipFile(cli.write_zip(out, [("repo-0123456789ab", "demo")])) as archive:
         assert archive.namelist() == ["out/repo-0123456789ab/measurement.json"]
+
+
+def test_no_remote_probe_leaves_the_pull_request_count_empty(py_repo, tmp_path):
+    proc = run(str(py_repo), "--no-build", "--no-remote-probe", "--out", str(tmp_path / "o"))
+    assert proc.returncode == 0, proc.stderr
+    block = json.loads((tmp_path / "o" / py_repo.name / "measurement.json").read_text())
+    assert block["git"]["pull_requests"] == {
+        "available": False,
+        "reason": "disabled_by_flag",
+        "host_style": None,
+        "total": None,
+    }
+
+
+def test_a_default_run_asks_the_remote_and_a_dead_one_is_a_reason_not_a_zero(
+    repo_builder, tmp_path
+):
+    repo = repo_builder({"a.py": "x = 1\n"}, remote=str(tmp_path / "gone.git"))
+    proc = run(str(repo), "--no-build", "--out", str(tmp_path / "o"))
+    assert proc.returncode == 0, proc.stderr
+    block = json.loads((tmp_path / "o" / repo.name / "measurement.json").read_text())
+    assert block["git"]["pull_requests"]["available"] is False
+    assert block["git"]["pull_requests"]["total"] is None

@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import contextlib
+import contextvars
 import csv
 import hashlib
 import json
@@ -52,22 +53,29 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
 from . import (
     __version__,
+    authenticity,
     classify,
     env,
+    extended,
     fileguard,
     git,
     history,
     identity,
+    notes,
+    objects,
     redact,
     schema,
+    sourcing,
     structure,
     tree,
 )
+from .build import audit as build_audit
 from .build import discover as build_discover
 from .build import probe as build_probe
 
@@ -137,6 +145,8 @@ _LANE_WORDS = {
     "structure": "structure",
     "history": "history depth",
     "identity": "company identity",
+    "authenticity": "authenticity",
+    "sourcing": "sourcing metadata",
     "build": "build check",
 }
 
@@ -444,6 +454,37 @@ def _split_host_and_path(url: str) -> tuple[str, str] | None:
     return None
 
 
+def folder_name(repo) -> str:
+    """The name a repository's output folder carries: its directory's name."""
+    return Path(repo).name or "repo"
+
+
+def display_name(repo, full_name: str | None) -> str:
+    """The remote's `owner/name` when there is one, else the checkout's folder name."""
+    return full_name or folder_name(Path(repo).resolve())
+
+
+#: Prefixes of well-known credentials. A folder named like one is not written out.
+_CREDENTIAL_SHAPE = re.compile(
+    r"(?:AKIA|ASIA|ghp_|gho_|ghs_|github_pat_|glpat-|sk-|xox[abprs]-)", re.IGNORECASE
+)
+
+
+def row_name(repo, full_name: str | None) -> str | None:
+    """`display_name`, or None when the name is not safe to write.
+
+    The folder name is already in the output (it names each repository's folder), so any
+    name the schema's folder-name token accepts is kept. One with a slash, a control
+    character, a credential shape or too many characters is left out, and the run goes on.
+    """
+    name = display_name(repo, full_name)
+    if full_name:
+        return name
+    if schema.REPO_ROW_NAME.pattern.fullmatch(name) and not _CREDENTIAL_SHAPE.match(name):
+        return name
+    return None
+
+
 def repo_full_name(repo) -> str | None:
     """What the remote calls this repository, as `owner/name`, or None if it will not say.
 
@@ -606,6 +647,7 @@ def build_codebase_repos_row(
     build_ok,
     testable_at_head,
     measured_at: str,
+    real_repo_name: str | None = None,
     status: str = "measured",
     skip_reason: str | None = None,
 ) -> dict:
@@ -625,12 +667,12 @@ def build_codebase_repos_row(
         else None
     )
     return {
-        # identity / provenance (the platform assigns the ids; the real name is withheld)
+        # identity / provenance (the platform assigns the ids; the repository's name is filled in)
         "id": None,
         "codebase_id": None,
         "service_id": None,
         "repo_digest": digest,
-        "real_repo_name": None,
+        "real_repo_name": real_repo_name,
         "fake_repo_name": f"repo-{digest[:12]}",  # stable, non-identifying handle
         "status": status,
         "skip_reason": skip_reason,
@@ -776,7 +818,7 @@ def write_outputs(
 # ---------------------------------------------------------------------------
 
 
-def _git_lane(repo: Path, git_top: int) -> tuple[dict, dict]:
+def _git_lane(repo: Path, git_top: int, no_remote_probe: bool = False) -> tuple[dict, dict]:
     """Run the git collector and, right after it, the commit calendar that needs its tip.
 
     These stay one lane instead of two because the calendar cannot start until it knows the
@@ -786,6 +828,13 @@ def _git_lane(repo: Path, git_top: int) -> tuple[dict, dict]:
     """
     git_raw = git.collect(repo, git_top=git_top)
     git_block = build_git_block(git_raw)
+    # The one call that leaves the machine. It runs here, in this process, so the operator's
+    # own git login reaches a private remote; `--no-remote-probe` skips it.
+    git_block["pull_requests"] = (
+        {"available": False, "reason": "disabled_by_flag", "host_style": None, "total": None}
+        if no_remote_probe
+        else git.count_pull_request_refs(repo)
+    )
     tip = git_block.get("effective_tip_sha") or git_block.get("head_sha") or "HEAD"
     git_block["commits_by_month"] = commits_by_month(repo, tip)
     git_block["active_days"] = active_days(repo, tip)
@@ -902,7 +951,87 @@ def build_lane(
     return fallback
 
 
-def measure(
+# ---------------------------------------------------------------------------
+# The extended block
+# ---------------------------------------------------------------------------
+
+#: Ceiling, in seconds, on the one `git log` read behind tickets, authors and root commits.
+EXTENDED_HISTORY_SECONDS = 300
+#: How long to wait for the public-host question, a little over the request's own timeout.
+_PROBE_WAIT_SECONDS = extended._PROBE_TIMEOUT_S + 2
+_PROBE_MIN_REMAINING_SECONDS = 8
+
+
+def _guarded(thunk, fallback):
+    """Run an extra reader; any failure of its own gives `fallback` and never stops the run."""
+    try:
+        return thunk()
+    except Exception as exc:
+        notes.add("extended.reader_failed", kind=type(exc).__name__)
+        return fallback
+
+
+def _public_status(
+    repo: Path, full_name: str | None, enabled: bool, deadline: Deadline | None = None
+) -> dict:
+    """`extended.public_status`, but never waiting longer than a few seconds for it.
+
+    With under `_PROBE_MIN_REMAINING_SECONDS` of the run's allowance left, no request is made.
+    """
+    box: dict = {}
+    if enabled and deadline is not None and deadline.remaining() < _PROBE_MIN_REMAINING_SECONDS:
+        return {
+            "public_on_host": None,
+            "fork_of_public": None,
+            "public_probe_reason": "unreachable",
+        }
+
+    def ask() -> None:
+        box["answer"] = extended.public_status(full_name, enabled, extended.remote_host(repo))
+
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(ask,), daemon=True)
+    worker.start()
+    worker.join(_PROBE_WAIT_SECONDS)
+    if "answer" in box:
+        return box["answer"]
+    return {"public_on_host": None, "fork_of_public": None, "public_probe_reason": "unreachable"}
+
+
+def _extended_block(
+    repo: Path,
+    full_name: str | None,
+    tree_raw: dict,
+    languages_outside_tests,
+    line_dates,
+    line_dates_complete: bool,
+    objects_raw: dict,
+    history_raw: dict,
+    vuln_audit: dict | None,
+    *,
+    enabled: bool,
+    deadline: Deadline | None = None,
+) -> dict:
+    """Every extended field, each from its reader, null when the reader had nothing to say."""
+    block: dict = dict.fromkeys(schema.EXTENDED_FIELDS)
+    block.update(objects_raw or {})
+    block.update(history_raw or {})
+    block.update(
+        _guarded(
+            lambda: extended.from_tree(
+                repo, {**tree_raw, "_languages_outside_tests": languages_outside_tests}
+            ),
+            {},
+        )
+    )
+    block.update(
+        _guarded(lambda: extended.pre_ai_lines(line_dates or Counter(), line_dates_complete), {})
+    )
+    block.update(_guarded(lambda: _public_status(repo, full_name, enabled, deadline), {}))
+    block.update(vuln_audit or {"vuln_audit_reason": "not_installed"})
+    return {key: block.get(key) for key in schema.EXTENDED_FIELDS}
+
+
+def _measure(
     repo: Path,
     *,
     top_files: int = 10,
@@ -919,6 +1048,7 @@ def measure(
     before_build=None,
     say=None,
     measurer: str | None = None,
+    no_remote_probe: bool = False,
 ) -> tuple[dict, dict]:
     """Collect everything and return `(codebase_repos_row, measurement)`.
 
@@ -975,11 +1105,28 @@ def measure(
     # handing back a measurement that is quietly missing a block.
     lanes = {
         "digest": lambda: repo_digest(repo),
-        "tree": lambda: tree.collect(repo, top_files=top_files),
-        "git": lambda: _git_lane(repo, git_top),
+        "tree": lambda: tree.collect_with_languages(repo, top_files=top_files),
+        "git": lambda: _git_lane(repo, git_top, no_remote_probe),
         "structure": lambda: structure.collect(repo),
         "history": lambda: history.collect(repo),
         "identity": lambda: identity.collect(repo, full_name),
+        # The same allowance as the sourcing block below, taken when the lane starts.
+        "authenticity": lambda: authenticity.collect(
+            repo, max(0.0, min(authenticity.LANE_SECONDS, deadline.remaining() / 4))
+        ),
+        # A quarter of what is left, at most the block's own ceiling, taken when the lane starts.
+        "sourcing": lambda: sourcing.collect(
+            repo, max(0.0, min(sourcing.LANE_SECONDS, deadline.remaining() / 4))
+        ),
+        # Our own extra readers. A failure inside one leaves its fields null, nothing more.
+        "objects": lambda: _guarded(
+            lambda: objects.collect(repo, deadline.slice(objects.GIT_SECONDS, reserve)),
+            objects.unmeasured("git_failed"),
+        ),
+        "extended_history": lambda: _guarded(
+            lambda: extended.from_history(repo, deadline.slice(EXTENDED_HISTORY_SECONDS, reserve)),
+            {},
+        ),
     }
 
     def run(name: str, thunk):
@@ -994,15 +1141,30 @@ def measure(
     clock.start_heartbeat()
     try:
         with cf.ThreadPoolExecutor(max_workers=max(1, min(workers, len(lanes)))) as pool:
-            futures = {name: pool.submit(run, name, thunk) for name, thunk in lanes.items()}
+            # A pool thread starts with an empty context. Each lane gets its own copy of this
+            # one, taken here on the calling thread, so the notes collector reaches it.
+            futures = {
+                name: pool.submit(contextvars.copy_context().run, run, name, thunk)
+                for name, thunk in lanes.items()
+            }
             results = {name: fut.result() for name, fut in futures.items()}
 
         digest = results["digest"]
         tree_raw = results["tree"]
+        # Languages seen outside test code, for a later reader: out before classifying and
+        # enforcing, so it never reaches the output.
+        _languages_outside_tests = tree_raw.pop("_languages_outside_tests", None)
         git_raw, git_block = results["git"]
         structure_raw = results["structure"]
         history_raw = results["history"]
         company = results["identity"]
+        authenticity_raw = results["authenticity"]
+        sourcing_raw = results["sourcing"]
+        # The blame dates are for a later reader, never for the output: out before enforcing.
+        _line_dates = sourcing_raw.pop("_line_dates", None)
+        _line_dates_complete = sourcing_raw.pop("_line_dates_complete", False)
+        objects_raw = results["objects"]
+        extended_history_raw = results["extended_history"]
 
         # --- phase 2: classification, which reads the tree lane's output ---
         with clock.lane("classify"):
@@ -1015,7 +1177,9 @@ def measure(
         build_ok = None
         testable_at_head = None
         build_raw = None
+        vuln_audit = None
         if do_build:
+            build_started = time.monotonic()
             with clock.lane("build"):
                 # The remainder, capped by the reserve. The check shares that out among
                 # its projects and phases itself and records the ones it could not reach as
@@ -1038,6 +1202,18 @@ def measure(
                         deadline,
                         say=say,
                     )
+                # Our own extra signal, kept for the extended block; it reads the lockfile only,
+                # inside what is left of the build's slice, and never changes the verdict.
+                vuln_audit = build_audit.run(
+                    repo,
+                    build_raw,
+                    min(
+                        build_audit.MAX_SECONDS,
+                        build_budget - (time.monotonic() - build_started),
+                        deadline.remaining(),
+                    ),
+                    not no_remote_probe,
+                )
             build_ok = build_raw.get("build_ok")
             testable_at_head = build_raw.get("build_and_tests_ran")
             if build_raw.get("note"):
@@ -1076,6 +1252,20 @@ def measure(
         "demo_reasoning": demo_reasoning,
     }
 
+    extended_block = _extended_block(
+        repo,
+        full_name,
+        tree_raw,
+        _languages_outside_tests,
+        _line_dates,
+        _line_dates_complete,
+        objects_raw,
+        extended_history_raw,
+        vuln_audit,
+        enabled=not no_remote_probe,
+        deadline=deadline,
+    )
+
     measurement = {
         "measurer_version": measurer or measurer_version(),
         "measured_at": measured_at,
@@ -1096,7 +1286,10 @@ def measure(
         "ext_signals": {
             "structure": structure_raw,
             "history": history_raw,
+            "authenticity": authenticity_raw,
+            "sourcing": sourcing_raw,
             "build": build_raw,
+            "extended": extended_block,
         },
     }
 
@@ -1124,9 +1317,25 @@ def measure(
         build_ok=build_ok,
         testable_at_head=testable_at_head,
         measured_at=measured_at,
+        real_repo_name=row_name(repo, full_name),
         status=status,
         skip_reason=skip_reason,
     )
     row = schema.enforce("codebase_repos", row)
     redact.audit_no_leak(row)
     return row, measurement
+
+
+def measure(
+    repo: Path, *, notes_out: notes.Collector | None = None, **options
+) -> tuple[dict, dict]:
+    """`_measure`, with every note the readers raise gathered into `notes_out` when given.
+
+    The collector is current for this call only; the lanes run under a copy of the context,
+    so it reaches them. With no `notes_out`, notes print to stderr as they are raised. The
+    rest of the arguments, and the return value, are those of `_measure`.
+    """
+    if notes_out is None:
+        return _measure(repo, **options)
+    with notes.collecting(notes_out):
+        return _measure(repo, **options)

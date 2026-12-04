@@ -20,13 +20,14 @@ __all__ = ["plan"]
 _IS_WIN = sys.platform.startswith("win")
 
 
-def _ensure_executable(path: Path, restore: list[tuple[Path, int]]) -> None:
+def _ensure_executable(path: Path, restore: list[tuple[Path, int]] | None) -> None:
     """Give a checked-in wrapper script its executable bit if the checkout lost it,
     remembering the original mode so the caller can put it back once the probe is done.
 
-    Windows carries no such bit, so there is nothing for this to do there.
+    Windows carries no such bit, so there is nothing for this to do there. With no `restore`
+    list the caller is only asking what the plan would be, and the checkout is left alone.
     """
-    if _IS_WIN or not path.is_file() or os.access(path, os.X_OK):
+    if restore is None or _IS_WIN or not path.is_file() or os.access(path, os.X_OK):
         return
     try:
         mode = path.stat().st_mode

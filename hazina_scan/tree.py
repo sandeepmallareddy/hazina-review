@@ -26,6 +26,7 @@ reporting zero lines of an unknown language without double-counting anything.
 from __future__ import annotations
 
 import json
+import os
 import re
 import tomllib
 from collections import defaultdict
@@ -83,6 +84,46 @@ def _read_head(path: Path, max_bytes: int, root: Path | None = None) -> str:
     the walk produced needs no such check (see `fileguard.is_regular_file`).
     """
     return fileguard.read_text(path, root, max_bytes, encoding="utf-8", errors="ignore")
+
+
+def ci_path(root: Path, *parts: str) -> Path:
+    """`root` joined with `parts`, each name matched without regard to case.
+
+    A name that exists exactly as written is used as it is. Otherwise the one directory
+    entry that differs from it only in case stands in for it (the first, in name order, if
+    several do). Without this a repository reads differently on a file system that ignores
+    case and on one that does not. Directories are only listed when they are real ones
+    inside `root`, so a link is never followed to find a name.
+    """
+    path = root
+    for segment in (s for part in parts for s in part.split("/") if s):
+        exact = path / segment
+        if not os.path.lexists(exact) and fileguard.is_directory(path, root):
+            folded = segment.casefold()
+            try:
+                names = sorted(os.listdir(path))
+            except OSError:
+                names = []
+            exact = next((path / n for n in names if n.casefold() == folded), exact)
+        path = exact
+    return path
+
+
+def is_vb6_source(path: Path) -> bool:
+    """Does the file open with the `VERSION` line of a Visual Basic 6 class or form?"""
+    try:
+        head = fileguard.read_bytes(path, None, 16)
+    except OSError:
+        return False
+    return head.removeprefix(b"\xef\xbb\xbf").upper().startswith(b"VERSION ")
+
+
+def is_code_file(path: Path) -> bool:
+    """Is this a source file: a code extension, and for `.cls` and `.frm` a VB6 header too."""
+    ext = path.suffix.lower()
+    if ext not in vocab.CODE_EXTENSIONS:
+        return False
+    return ext not in vocab.VB6_HEADER_EXTENSIONS or is_vb6_source(path)
 
 
 def is_generated(path: Path) -> bool:
@@ -155,7 +196,9 @@ def jvm_dotnet_loc_share(loc_by_language: dict[str, int], total_loc: int) -> flo
     return round(family / total_loc, 4)
 
 
-def analyze_languages(all_files: list[tuple[Path, str]]) -> dict:
+def analyze_languages(
+    all_files: list[tuple[Path, str]], outside_tests: set[str] | None = None
+) -> dict:
     """Lines and file counts per language, over code files that nobody generated.
 
     A file counts towards its language even when it is empty, because an empty
@@ -163,17 +206,23 @@ def analyze_languages(all_files: list[tuple[Path, str]]) -> dict:
     about it. The primary language is simply the one with the most lines, and the
     secondary languages are the next three -- no threshold, because a share small enough
     to argue about is already visible in `loc_by_language`.
+
+    `outside_tests`, when given, is filled with the languages that have at least one counted
+    file outside test code. It is the walk's side note for a later reader and does not
+    change the returned block.
     """
     loc_by_lang: dict[str, int] = defaultdict(int)
     file_count_by_lang: dict[str, int] = defaultdict(int)
 
-    for abs_path, _rel_path in all_files:
+    for abs_path, rel_path in all_files:
         ext = abs_path.suffix.lower()
-        if ext not in vocab.CODE_EXTENSIONS:
+        if not is_code_file(abs_path):
             continue
         if is_generated(abs_path):
             continue
         lang = vocab.LANGUAGE_BY_EXT.get(ext, "Other")
+        if outside_tests is not None and not is_test_file(rel_path):
+            outside_tests.add(lang)
         loc_by_lang[lang] += count_lines(abs_path)
         file_count_by_lang[lang] += 1
 
@@ -211,7 +260,7 @@ def analyze_file_sizes(
     generated_excluded = 0
 
     for abs_path, rel_path in all_files:
-        if abs_path.suffix.lower() not in vocab.CODE_EXTENSIONS:
+        if not is_code_file(abs_path):
             continue
         if is_generated(abs_path):
             generated_excluded += 1
@@ -483,9 +532,10 @@ MANIFEST_PARSE_BYTES = 262_144
 #: parsed and so lose only their tail when they are longer than this.
 DEP_LIST_BYTES = 131_072
 
-#: How much of a lockfile is counted. Lockfiles run to megabytes and the count is of
-#: entries in what was read; past a megabyte the answer is "a great many" either way.
-LOCKFILE_BYTES = 1_000_000
+#: The largest lockfile that is counted. It is read whole, because a truncated JSON lockfile
+#: does not parse, and parsing takes about ten times the file's size in memory; a bigger
+#: one is left out, the same on every system.
+LOCKFILE_MAX_BYTES = 32 * 1024 * 1024
 
 #: One PEP 508 requirement's name, up to the first version specifier or marker.
 _PEP508_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -658,65 +708,70 @@ def collect_dependency_names(root: Path) -> dict[str, list[str]]:
             if normalized:
                 names[ecosystem].add(normalized)
 
-    if fileguard.exists(root / "package.json", root):
-        add("npm", _npm_dep_names(_read_json(root / "package.json", root=root)))
+    if fileguard.exists(ci_path(root, "package.json"), root):
+        add("npm", _npm_dep_names(_read_json(ci_path(root, "package.json"), root=root)))
 
     for req in ("requirements.txt", "requirements-dev.txt"):
-        if fileguard.exists(root / req, root):
-            text = _read_head(root / req, DEP_LIST_BYTES, root)
+        if fileguard.exists(ci_path(root, req), root):
+            text = _read_head(ci_path(root, req), DEP_LIST_BYTES, root)
             add("pypi", [_requirement_name(line.split("#", 1)[0]) for line in text.splitlines()])
 
-    if fileguard.exists(root / "pyproject.toml", root):
-        add("pypi", _pyproject_dep_names(_read_toml(root / "pyproject.toml", root=root)))
+    if fileguard.exists(ci_path(root, "pyproject.toml"), root):
+        add("pypi", _pyproject_dep_names(_read_toml(ci_path(root, "pyproject.toml"), root=root)))
 
-    if fileguard.exists(root / "Pipfile", root):
-        pipfile = _read_toml(root / "Pipfile", root=root)
+    if fileguard.exists(ci_path(root, "Pipfile"), root):
+        pipfile = _read_toml(ci_path(root, "Pipfile"), root=root)
         for field in ("packages", "dev-packages"):
             add("pypi", _mapping(pipfile.get(field)))
 
-    if fileguard.exists(root / "setup.py", root):
-        text = _read_head(root / "setup.py", DEP_LIST_BYTES, root)
+    if fileguard.exists(ci_path(root, "setup.py"), root):
+        text = _read_head(ci_path(root, "setup.py"), DEP_LIST_BYTES, root)
         for block in _SETUP_PY_REQUIRES.findall(text):
             add("pypi", [_requirement_name(s) for s in _QUOTED.findall(block)])
 
-    if fileguard.exists(root / "setup.cfg", root):
+    if fileguard.exists(ci_path(root, "setup.cfg"), root):
         add(
             "pypi",
-            _setup_cfg_requirement_names(_read_head(root / "setup.cfg", DEP_LIST_BYTES, root)),
+            _setup_cfg_requirement_names(
+                _read_head(ci_path(root, "setup.cfg"), DEP_LIST_BYTES, root)
+            ),
         )
 
     for env in ("environment.yml", "environment.yaml"):
-        if fileguard.exists(root / env, root):
-            text = _read_head(root / env, DEP_LIST_BYTES, root)
+        if fileguard.exists(ci_path(root, env), root):
+            text = _read_head(ci_path(root, env), DEP_LIST_BYTES, root)
             add("pypi", _yaml_block_keys(text, ("dependencies", "pip")))
 
-    if fileguard.exists(root / "go.mod", root):
-        add("go", _GO_MODULE.findall(_read_head(root / "go.mod", DEP_LIST_BYTES, root)))
+    if fileguard.exists(ci_path(root, "go.mod"), root):
+        add("go", _GO_MODULE.findall(_read_head(ci_path(root, "go.mod"), DEP_LIST_BYTES, root)))
 
-    if fileguard.exists(root / "Cargo.toml", root):
-        cargo = _read_toml(root / "Cargo.toml", root=root)
+    if fileguard.exists(ci_path(root, "Cargo.toml"), root):
+        cargo = _read_toml(ci_path(root, "Cargo.toml"), root=root)
         for field in ("dependencies", "dev-dependencies", "build-dependencies"):
             add("cargo", _mapping(cargo.get(field)))
         add("cargo", _mapping(_mapping(cargo.get("workspace")).get("dependencies")))
 
-    if fileguard.exists(root / "Gemfile", root):
-        add("gem", _GEMFILE_GEM.findall(_read_head(root / "Gemfile", DEP_LIST_BYTES, root)))
+    if fileguard.exists(ci_path(root, "Gemfile"), root):
+        add("gem", _GEMFILE_GEM.findall(_read_head(ci_path(root, "Gemfile"), DEP_LIST_BYTES, root)))
 
-    if fileguard.exists(root / "composer.json", root):
-        composer = _read_json(root / "composer.json", root=root)
+    if fileguard.exists(ci_path(root, "composer.json"), root):
+        composer = _read_json(ci_path(root, "composer.json"), root=root)
         for field in ("require", "require-dev"):
             add("composer", _mapping(composer.get(field)))
 
-    if fileguard.exists(root / "pom.xml", root):
-        text = _read_head(root / "pom.xml", MANIFEST_PARSE_BYTES, root)
+    if fileguard.exists(ci_path(root, "pom.xml"), root):
+        text = _read_head(ci_path(root, "pom.xml"), MANIFEST_PARSE_BYTES, root)
         add("maven", [value for _, value in _POM_COORD.findall(text)])
 
     for gradle in ("build.gradle", "build.gradle.kts"):
-        if fileguard.exists(root / gradle, root):
-            add("maven", _GRADLE_COORD.findall(_read_head(root / gradle, DEP_LIST_BYTES, root)))
+        if fileguard.exists(ci_path(root, gradle), root):
+            add(
+                "maven",
+                _GRADLE_COORD.findall(_read_head(ci_path(root, gradle), DEP_LIST_BYTES, root)),
+            )
 
-    if fileguard.exists(root / "pubspec.yaml", root):
-        text = _read_head(root / "pubspec.yaml", DEP_LIST_BYTES, root)
+    if fileguard.exists(ci_path(root, "pubspec.yaml"), root):
+        text = _read_head(ci_path(root, "pubspec.yaml"), DEP_LIST_BYTES, root)
         add("pub", _yaml_block_keys(text, ("dependencies", "dev_dependencies")))
 
     return {ecosystem: sorted(found) for ecosystem, found in names.items()}
@@ -784,7 +839,7 @@ def analyze_frameworks(root: Path) -> list[str]:
     """
     detected: list[str] = []
     for marker, framework in vocab.FRAMEWORK_MARKERS:
-        if fileguard.exists(root / marker, root):
+        if fileguard.exists(ci_path(root, marker), root):
             detected.append(framework)
 
     pypi = set(collect_dependency_names(root).get("pypi", []))
@@ -792,8 +847,8 @@ def analyze_frameworks(root: Path) -> list[str]:
         if name in pypi:
             detected.append(framework)
 
-    if fileguard.exists(root / "package.json", root):
-        pkg = _read_json(root / "package.json", MANIFEST_HEAD_BYTES, root=root)
+    if fileguard.exists(ci_path(root, "package.json"), root):
+        pkg = _read_json(ci_path(root, "package.json"), MANIFEST_HEAD_BYTES, root=root)
         all_deps = {**_mapping(pkg.get("dependencies")), **_mapping(pkg.get("devDependencies"))}
         if "react" in all_deps and not any(f in detected for f in vocab.REACT_META_FRAMEWORKS):
             detected.append("React")
@@ -878,7 +933,7 @@ def _locked_entry_count(rel_path: str, content: str) -> int:
     return 0
 
 
-def analyze_dependencies(root: Path) -> dict:
+def analyze_dependencies(root: Path, source_files: list[tuple[Path, str]]) -> dict:
     """What the repository depends on, what locks it, and what keeps it current.
 
     Direct counts come from the manifests, which is what a team wrote down; the transitive
@@ -902,55 +957,50 @@ def analyze_dependencies(root: Path) -> dict:
         result["package_managers"].append(vocab.MANIFEST_TO_PM[manifest])
         result["lockfiles_expected"].append(vocab.LOCKFILE_EXPECTED_BY_MANIFEST[manifest])
 
-    if fileguard.exists(root / "package.json", root):
+    if fileguard.exists(ci_path(root, "package.json"), root):
         record("package.json")
-        pkg = _read_json(root / "package.json", MANIFEST_HEAD_BYTES, root=root)
+        pkg = _read_json(ci_path(root, "package.json"), MANIFEST_HEAD_BYTES, root=root)
         result["direct_runtime_deps"] += len(_mapping(pkg.get("dependencies")))
         result["direct_dev_deps"] += len(_mapping(pkg.get("devDependencies")))
 
     # Python: the first manifest found stands for the ecosystem. Which of pip, poetry and
     # uv installed it is not knowable from the file, so the family is named instead.
     for manifest in vocab.PYTHON_MANIFESTS:
-        if fileguard.exists(root / manifest, root):
+        if fileguard.exists(ci_path(root, manifest), root):
             result["manifests_found"].append(manifest)
             result["package_managers"].append(vocab.MANIFEST_TO_PM["pyproject.toml"])
             result["lockfiles_expected"].append(vocab.PYTHON_LOCKFILE_EXPECTED)
             break
 
-    if fileguard.exists(root / "go.mod", root):
+    if fileguard.exists(ci_path(root, "go.mod"), root):
         record("go.mod")
         result["direct_runtime_deps"] += _go_require_count(
-            _read_head(root / "go.mod", MANIFEST_HEAD_BYTES, root)
+            _read_head(ci_path(root, "go.mod"), MANIFEST_HEAD_BYTES, root)
         )
 
     # Cargo, Bundler and Composer are recorded but not counted: their manifests declare
     # dependencies in tables this does not parse, and a wrong count is worse than none.
     for manifest in ("Cargo.toml", "Gemfile", "composer.json"):
-        if fileguard.exists(root / manifest, root):
+        if fileguard.exists(ci_path(root, manifest), root):
             record(manifest)
 
-    # One lockfile per format, anywhere in the tree -- a monorepo locks per workspace, and
-    # the first one found is enough to say the format is in use. Vendored trees and the
-    # git directory are not the repository's own lockfiles.
-    for pattern in vocab.LOCKFILE_PATTERNS:
-        for candidate in root.rglob(pattern):
-            if not fileguard.is_regular_file(candidate, root):
-                continue
-            rel = str(candidate.relative_to(root))
-            if "node_modules" not in rel and ".git" not in rel:
-                result["lockfiles_found"].append(rel)
-                break
+    # Every lockfile among the walked files, in path order: a monorepo locks per workspace,
+    # and listing in walk order would give a different list on different file systems.
+    # Only walked files count, so vendored and build directories are never searched.
+    result["lockfiles_found"] = sorted(
+        rel for _abs, rel in source_files if Path(rel).name in vocab.LOCKFILE_PATTERNS
+    )
 
     for rel in result["lockfiles_found"]:
         lock_path = root / rel
         if not fileguard.is_regular_file(lock_path, root):
             continue
-        result["total_transitive_deps"] += _locked_entry_count(
-            rel, _read_head(lock_path, LOCKFILE_BYTES, root)
-        )
+        if lock_path.stat().st_size > LOCKFILE_MAX_BYTES:
+            continue
+        result["total_transitive_deps"] += _locked_entry_count(rel, _read_head(lock_path, -1, root))
 
     for tool, markers in vocab.DEP_UPDATE_TOOLING:
-        if any(fileguard.exists(root / marker, root) for marker in markers):
+        if any(fileguard.exists(ci_path(root, marker), root) for marker in markers):
             result["dep_update_tooling"] = tool
             break
 
@@ -971,15 +1021,15 @@ def analyze_lint_config(root: Path) -> dict:
     """
     detected: dict[str, str] = {}
     for filename, tool in vocab.LINT_CONFIGS.items():
-        if not fileguard.exists(root / filename, root):
+        if not fileguard.exists(ci_path(root, filename), root):
             continue
         if filename == "pyproject.toml":
-            content = _read_head(root / filename, MANIFEST_HEAD_BYTES, root)
+            content = _read_head(ci_path(root, filename), MANIFEST_HEAD_BYTES, root)
             for linter in vocab.PYPROJECT_LINTERS:
                 if f"[tool.{linter}]" in content:
                     detected[linter] = filename
         elif filename == "setup.cfg":
-            if "[flake8]" in _read_head(root / filename, MANIFEST_HEAD_BYTES, root):
+            if "[flake8]" in _read_head(ci_path(root, filename), MANIFEST_HEAD_BYTES, root):
                 detected["flake8"] = filename
         else:
             detected[tool] = filename
@@ -1005,7 +1055,7 @@ def analyze_test_framework(root: Path) -> dict:
     coverage_threshold = None
 
     for config in vocab.JS_TEST_CONFIG_FILES:
-        if not fileguard.exists(root / config, root):
+        if not fileguard.exists(ci_path(root, config), root):
             continue
         config_files.append(config)
         for token, framework in vocab.JS_TEST_CONFIG_FRAMEWORKS:
@@ -1014,35 +1064,39 @@ def analyze_test_framework(root: Path) -> dict:
                 break
 
     for config in vocab.PYTEST_CONFIG_FILES:
-        if not fileguard.exists(root / config, root):
+        if not fileguard.exists(ci_path(root, config), root):
             continue
-        content = _read_head(root / config, MANIFEST_HEAD_BYTES, root)
+        content = _read_head(ci_path(root, config), MANIFEST_HEAD_BYTES, root)
         if any(marker in content for marker in vocab.PYTEST_CONFIG_MARKERS):
             if "pytest" not in frameworks:
                 frameworks.append("pytest")
                 config_files.append(config)
 
-    if fileguard.exists(root / "go.mod", root):
+    if fileguard.exists(ci_path(root, "go.mod"), root):
         frameworks.append("go test")
-    if fileguard.exists(root / "Cargo.toml", root):
+    if fileguard.exists(ci_path(root, "Cargo.toml"), root):
         frameworks.append("cargo test")
-    if fileguard.exists(root / ".rspec", root) or fileguard.is_directory(root / "spec", root):
+    if fileguard.exists(ci_path(root, ".rspec"), root) or fileguard.is_directory(
+        ci_path(root, "spec"), root
+    ):
         frameworks.append("RSpec")
-    if fileguard.is_directory(root / "test", root) and fileguard.exists(root / "Gemfile", root):
+    if fileguard.is_directory(ci_path(root, "test"), root) and fileguard.exists(
+        ci_path(root, "Gemfile"), root
+    ):
         frameworks.append("Minitest")
-    if fileguard.exists(root / "phpunit.xml", root) or fileguard.exists(
-        root / "phpunit.xml.dist", root
+    if fileguard.exists(ci_path(root, "phpunit.xml"), root) or fileguard.exists(
+        ci_path(root, "phpunit.xml.dist"), root
     ):
         frameworks.append("PHPUnit")
 
-    pkg_content = _read_head(root / "package.json", MANIFEST_HEAD_BYTES, root)
+    pkg_content = _read_head(ci_path(root, "package.json"), MANIFEST_HEAD_BYTES, root)
     for probes, tooling in vocab.JS_COVERAGE_PROBES:
         if any(probe in pkg_content for probe in probes):
             coverage_tooling = tooling
             break
 
     for config in vocab.COVERAGE_CONFIG_FILES:
-        content = _read_head(root / config, MANIFEST_HEAD_BYTES, root)
+        content = _read_head(ci_path(root, config), MANIFEST_HEAD_BYTES, root)
         if "coverage" not in content:
             continue
         if not coverage_tooling:
@@ -1053,7 +1107,7 @@ def analyze_test_framework(root: Path) -> dict:
         if match:
             coverage_threshold = int(match.group(1))
 
-    pyproject = _read_head(root / "pyproject.toml", MANIFEST_HEAD_BYTES, root)
+    pyproject = _read_head(ci_path(root, "pyproject.toml"), MANIFEST_HEAD_BYTES, root)
     if "coverage" in pyproject or "pytest-cov" in pyproject:
         coverage_tooling = coverage_tooling or "pytest-cov"
 
@@ -1077,8 +1131,8 @@ def infer_project_type(root: Path, frameworks: list[str]) -> str:
     point has not said what it is, and naming it anyway would be a guess dressed as a
     measurement.
     """
-    if fileguard.exists(root / "package.json", root):
-        pkg = _read_json(root / "package.json", MANIFEST_HEAD_BYTES, root=root)
+    if fileguard.exists(ci_path(root, "package.json"), root):
+        pkg = _read_json(ci_path(root, "package.json"), MANIFEST_HEAD_BYTES, root=root)
         # A package with an entry point that is not marked private is published for other
         # code to import -- unless a meta-framework owns it, in which case the entry point
         # is the framework's and the repository is an application.
@@ -1099,12 +1153,14 @@ def infer_project_type(root: Path, frameworks: list[str]) -> str:
         return "infrastructure"
     if any(f in frameworks for f in vocab.BINARY_OR_LIBRARY_FRAMEWORKS):
         # A Go or Rust toolchain builds either a binary or a library; the layout says which.
-        if fileguard.exists(root / "main.go", root) or fileguard.is_directory(root / "cmd", root):
-            return "CLI / service"
-        if fileguard.exists(root / "src" / "main.rs", root) or fileguard.exists(
-            root / "src" / "lib.rs", root
+        if fileguard.exists(ci_path(root, "main.go"), root) or fileguard.is_directory(
+            ci_path(root, "cmd"), root
         ):
-            main_rs = _read_head(root / "src" / "main.rs", MANIFEST_HEAD_BYTES, root)
+            return "CLI / service"
+        if fileguard.exists(ci_path(root, "src", "main.rs"), root) or fileguard.exists(
+            ci_path(root, "src", "lib.rs"), root
+        ):
+            main_rs = _read_head(ci_path(root, "src", "main.rs"), MANIFEST_HEAD_BYTES, root)
             return "CLI" if "fn main()" in main_rs else "library"
     return "unknown"
 
@@ -1154,7 +1210,7 @@ _JENKINS_SH = re.compile(
 def _make_recipe(root: Path, target: str) -> list[str]:
     """Return the commands one Makefile target runs, taken from the Makefile in the tree."""
     for name in ("Makefile", "makefile", "GNUmakefile"):
-        text = _read_head(root / name, MAKEFILE_BYTES, root)
+        text = _read_head(ci_path(root, name), MAKEFILE_BYTES, root)
         if not text:
             continue
         lines: list[str] = []
@@ -1181,7 +1237,7 @@ def _npm_script_body(root: Path, script: str) -> list[str]:
     read and judged on what it runs.
     """
     scripts = _mapping(
-        _read_json(root / "package.json", MANIFEST_HEAD_BYTES, root=root).get("scripts")
+        _read_json(ci_path(root, "package.json"), MANIFEST_HEAD_BYTES, root=root).get("scripts")
     )
     body = scripts.get(script)
     return [body] if isinstance(body, str) else []
@@ -1372,7 +1428,7 @@ def _find_ci_configs(root: Path) -> tuple[list[str], list[str], list[tuple[str, 
             contents.append((relative, _read_head(path, MANIFEST_HEAD_BYTES, root)))
 
     for candidate, system in vocab.CI_CONFIGS:
-        entry = root / candidate
+        entry = ci_path(root, candidate)
         # Some entries in that table are directories -- `.github/workflows` among them --
         # and a directory must not be opened as though it were a configuration file. The
         # workflow directory is handled on its own terms just below.
@@ -1380,7 +1436,7 @@ def _find_ci_configs(root: Path) -> tuple[list[str], list[str], list[tuple[str, 
             systems.append(system)
             remember(entry)
 
-    workflows = root / ".github" / "workflows"
+    workflows = ci_path(root, ".github", "workflows")
     if fileguard.is_directory(workflows, root):
         if "GitHub Actions" not in systems:
             systems.append("GitHub Actions")
@@ -1483,7 +1539,7 @@ def analyze_hygiene(root: Path, source_files: list[tuple[Path, str]]) -> dict:
     input_validation_patterns: list[str] = []
 
     for config_path, _system in vocab.CI_CONFIGS:
-        full = root / config_path
+        full = ci_path(root, config_path)
         if fileguard.exists(full, root):
             # A directory reads as empty rather than raising: `.github/workflows` is one of
             # these entries and its files are read below.
@@ -1491,7 +1547,7 @@ def analyze_hygiene(root: Path, source_files: list[tuple[Path, str]]) -> dict:
                 dep_audit_in_ci = True
                 break
 
-    gha_dir = root / ".github" / "workflows"
+    gha_dir = ci_path(root, ".github", "workflows")
     if fileguard.is_directory(gha_dir, root):
         for workflow in list(gha_dir.glob("*.yml")) + list(gha_dir.glob("*.yaml")):
             if vocab.DEP_AUDIT_TEXT.search(_read_head(workflow, MANIFEST_HEAD_BYTES, root)):
@@ -1501,9 +1557,7 @@ def analyze_hygiene(root: Path, source_files: list[tuple[Path, str]]) -> dict:
         (
             (abs_path, rel_path)
             for abs_path, rel_path in source_files
-            if abs_path.suffix.lower() in vocab.CODE_EXTENSIONS
-            and not is_test_file(rel_path)
-            and ".env" not in rel_path
+            if is_code_file(abs_path) and not is_test_file(rel_path) and ".env" not in rel_path
         ),
         key=lambda pair: pair[1],
     )[:HYGIENE_SCAN_LIMIT]
@@ -1538,13 +1592,14 @@ def analyze_documentation(root: Path) -> dict:
     the word we searched for, never the line we found it on, so no prose leaves here.
     """
     readme = next(
-        (name for name in vocab.README_FILENAMES if fileguard.exists(root / name, root)), None
+        (name for name in vocab.README_FILENAMES if fileguard.exists(ci_path(root, name), root)),
+        None,
     )
 
     readme_sections: list[str] = []
     readme_loc = 0
     if readme:
-        content = _read_head(root / readme, MANIFEST_HEAD_BYTES, root)
+        content = _read_head(ci_path(root, readme), MANIFEST_HEAD_BYTES, root)
         readme_loc = len([line for line in content.splitlines() if line.strip()])
         readme_sections = [
             topic for topic in vocab.README_SECTION_TOPICS if re.search(topic, content, re.I)
@@ -1555,20 +1610,28 @@ def analyze_documentation(root: Path) -> dict:
         "readme_loc": readme_loc,
         "readme_sections_detected": readme_sections,
         "changelog": next(
-            (name for name in vocab.CHANGELOG_FILENAMES if fileguard.exists(root / name, root)),
+            (
+                name
+                for name in vocab.CHANGELOG_FILENAMES
+                if fileguard.exists(ci_path(root, name), root)
+            ),
             None,
         ),
         "contributing_guide": next(
-            (name for name in vocab.CONTRIBUTING_FILENAMES if fileguard.exists(root / name, root)),
+            (
+                name
+                for name in vocab.CONTRIBUTING_FILENAMES
+                if fileguard.exists(ci_path(root, name), root)
+            ),
             None,
         ),
         "has_pr_template": (
-            fileguard.exists(root / ".github" / "PULL_REQUEST_TEMPLATE.md", root)
-            or fileguard.exists(root / ".github" / "pull_request_template.md", root)
+            fileguard.exists(ci_path(root, ".github", "PULL_REQUEST_TEMPLATE.md"), root)
+            or fileguard.exists(ci_path(root, ".github", "pull_request_template.md"), root)
         ),
         "has_issue_template": (
-            fileguard.is_directory(root / ".github" / "ISSUE_TEMPLATE", root)
-            or fileguard.exists(root / ".github" / "issue_template.md", root)
+            fileguard.is_directory(ci_path(root, ".github", "ISSUE_TEMPLATE"), root)
+            or fileguard.exists(ci_path(root, ".github", "issue_template.md"), root)
         ),
     }
 
@@ -1590,7 +1653,7 @@ def analyze_demo_signals(root: Path, docs: dict) -> dict:
     a scaffold, or a well-known demonstration application named in it.
     """
     readme = docs.get("readme")
-    readme_text = _read_head(root / readme, SOURCE_SNIFF_BYTES, root) if readme else ""
+    readme_text = _read_head(ci_path(root, readme), SOURCE_SNIFF_BYTES, root) if readme else ""
 
     known_demo = bool(vocab.KNOWN_DEMO_PATTERN.search(readme_text))
     template_readme = bool(vocab.TEMPLATE_README_PATTERN.search(readme_text))
@@ -1598,7 +1661,7 @@ def analyze_demo_signals(root: Path, docs: dict) -> dict:
 
     # The default fingerprints a scaffolding tool leaves behind.
     def exists(*parts: str) -> bool:
-        return fileguard.exists(root / Path(*parts), root)
+        return fileguard.exists(ci_path(root, *parts), root)
 
     scaffold = (
         ((exists("src", "App.js") or exists("src", "App.tsx")) and exists("src", "logo.svg"))
@@ -1642,25 +1705,29 @@ def analyze_reproducibility(root: Path, source_files: list[tuple[Path, str]]) ->
     """
     return {
         "has_dockerfile": (
-            fileguard.exists(root / "Dockerfile", root)
+            fileguard.exists(ci_path(root, "Dockerfile"), root)
             or any(
-                fileguard.exists(root / f"Dockerfile.{suffix}", root)
+                fileguard.exists(ci_path(root, f"Dockerfile.{suffix}"), root)
                 for suffix in vocab.DEV_DOCKERFILE_SUFFIXES
             )
         ),
         "has_docker_compose": (
-            fileguard.exists(root / "docker-compose.yml", root)
-            or fileguard.exists(root / "docker-compose.yaml", root)
+            fileguard.exists(ci_path(root, "docker-compose.yml"), root)
+            or fileguard.exists(ci_path(root, "docker-compose.yaml"), root)
         ),
         "has_devcontainer": (
-            fileguard.is_directory(root / ".devcontainer", root)
-            or fileguard.exists(root / "devcontainer.json", root)
+            fileguard.is_directory(ci_path(root, ".devcontainer"), root)
+            or fileguard.exists(ci_path(root, "devcontainer.json"), root)
         ),
-        "has_nix": fileguard.exists(root / "flake.nix", root)
-        or fileguard.exists(root / "shell.nix", root),
+        "has_nix": fileguard.exists(ci_path(root, "flake.nix"), root)
+        or fileguard.exists(ci_path(root, "shell.nix"), root),
         # The filename only. The file itself is never opened.
         "env_example_file": next(
-            (name for name in vocab.ENV_EXAMPLE_FILENAMES if fileguard.exists(root / name, root)),
+            (
+                name
+                for name in vocab.ENV_EXAMPLE_FILENAMES
+                if fileguard.exists(ci_path(root, name), root)
+            ),
             None,
         ),
         "env_vars_referenced_in_source": [],
@@ -1673,9 +1740,9 @@ def analyze_reproducibility(root: Path, source_files: list[tuple[Path, str]]) ->
 # Observability
 # ---------------------------------------------------------------------------
 
-#: How many source files are read looking for a health route or a metrics exporter. A
-#: bound rather than a sample: a service that exposes either declares it early and often.
-OBSERVABILITY_SCAN_LIMIT = 200
+#: The most source files read looking for a health route or a metrics exporter. A backstop
+#: only: the scan stops as soon as both are found, and below this it reads every file.
+OBSERVABILITY_SCAN_LIMIT = 20_000
 
 
 def analyze_observability(root: Path, source_files: list[tuple[Path, str]]) -> dict:
@@ -1691,15 +1758,15 @@ def analyze_observability(root: Path, source_files: list[tuple[Path, str]]) -> d
     has_health_endpoint = False
     has_metrics = False
 
-    package_json = _read_head(root / "package.json", MANIFEST_HEAD_BYTES, root)
+    package_json = _read_head(ci_path(root, "package.json"), MANIFEST_HEAD_BYTES, root)
     for lib in vocab.NPM_LOGGING_LIBS:
         if lib in package_json:
             logging_framework = lib
             break
 
     python_manifests = _read_head(
-        root / "requirements.txt", MANIFEST_HEAD_BYTES, root
-    ) + _read_head(root / "pyproject.toml", MANIFEST_HEAD_BYTES)
+        ci_path(root, "requirements.txt"), MANIFEST_HEAD_BYTES, root
+    ) + _read_head(ci_path(root, "pyproject.toml"), MANIFEST_HEAD_BYTES)
     for lib in vocab.PYPI_LOGGING_LIBS:
         if lib in python_manifests:
             logging_framework = lib
@@ -1710,20 +1777,25 @@ def analyze_observability(root: Path, source_files: list[tuple[Path, str]]) -> d
             error_tracking = lib
             break
 
-    scanned = 0
-    for abs_path, rel_path in source_files:
-        if abs_path.suffix.lower() not in vocab.CODE_EXTENSIONS or is_test_file(rel_path):
-            continue
+    # In path order, so every file system reads the same files.
+    scan_files = sorted(
+        (
+            (abs_path, rel_path)
+            for abs_path, rel_path in source_files
+            if is_code_file(abs_path) and not is_test_file(rel_path)
+        ),
+        key=lambda pair: pair[1],
+    )[:OBSERVABILITY_SCAN_LIMIT]
+    for abs_path, _rel_path in scan_files:
+        if has_health_endpoint and has_metrics:
+            break
         content = _read_head(abs_path, SOURCE_SNIFF_BYTES)
         if vocab.HEALTH_ENDPOINT_TEXT.search(content):
             has_health_endpoint = True
         if vocab.METRICS_TEXT.search(content):
             has_metrics = True
-        scanned += 1
-        if scanned > OBSERVABILITY_SCAN_LIMIT:
-            break
 
-    go_mod = _read_head(root / "go.mod", MANIFEST_HEAD_BYTES, root)
+    go_mod = _read_head(ci_path(root, "go.mod"), MANIFEST_HEAD_BYTES, root)
     for lib in vocab.GO_LOGGING_LIBS:
         if lib in go_mod:
             logging_framework = lib
@@ -1806,24 +1878,24 @@ def analyze_class_signals(
             dockerfile_count += 1
 
     infra_hits = set(keyword_hits.get("infra_libs", []))
-    pulumi_present = fileguard.exists(root / "Pulumi.yaml", root) or bool(
+    pulumi_present = fileguard.exists(ci_path(root, "Pulumi.yaml"), root) or bool(
         infra_hits & {"pulumi", "@pulumi"}
     )
     ansible_present = (
-        fileguard.exists(root / "ansible.cfg", root)
-        or fileguard.exists(root / "playbook.yml", root)
-        or fileguard.is_directory(root / "playbooks", root)
+        fileguard.exists(ci_path(root, "ansible.cfg"), root)
+        or fileguard.exists(ci_path(root, "playbook.yml"), root)
+        or fileguard.is_directory(ci_path(root, "playbooks"), root)
         or bool(infra_hits & {"ansible", "ansible-core"})
     )
     # The marker files that name Helm and Terraform in `analyze_frameworks`, checked here
     # directly rather than by taking the framework list apart again.
-    helm_present = fileguard.exists(root / "Chart.yaml", root) or fileguard.exists(
-        root / "helm" / "Chart.yaml", root
+    helm_present = fileguard.exists(ci_path(root, "Chart.yaml"), root) or fileguard.exists(
+        ci_path(root, "helm", "Chart.yaml"), root
     )
     terraform_present = (
         tf_count > 0
-        or fileguard.exists(root / "main.tf", root)
-        or fileguard.exists(root / "terraform.tfstate", root)
+        or fileguard.exists(ci_path(root, "main.tf"), root)
+        or fileguard.exists(ci_path(root, "terraform.tfstate"), root)
     )
 
     loc_by_language = languages["loc_by_language"]
@@ -1896,7 +1968,20 @@ def _fold_iac_into_languages(languages: dict, iac: dict) -> dict:
 
 
 def collect(repo: Path, top_files: int = 10) -> dict:
-    """Everything this module measures about a checkout, as one block.
+    """Everything this module measures about a checkout, as one block."""
+    block = collect_with_languages(repo, top_files)
+    block.pop("_languages_outside_tests")
+    return block
+
+
+def collect_with_languages(repo: Path, top_files: int = 10) -> dict:
+    """`collect`, plus the private `_languages_outside_tests` key (a sorted list).
+
+    That key names the languages with a counted file outside test code. It comes from the
+    same walk, and the orchestrator removes it before the block is validated, so it never
+    reaches the output. `collect` drops it, which keeps its keys the documented ones.
+
+    Everything this module measures about a checkout, as one block.
 
     One walk feeds every analysis below it. `repo_path` and `repo_name` are the only two
     fields here that name anything of the operator's, and the schema drops both on the way
@@ -1905,7 +1990,8 @@ def collect(repo: Path, top_files: int = 10) -> dict:
     root = Path(repo).resolve()
     all_files = walk_source_files(root)
 
-    languages = analyze_languages(all_files)
+    outside_tests: set[str] = set()
+    languages = analyze_languages(all_files, outside_tests)
     iac = analyze_iac(all_files, root)
     # Working state, not an output: the sized infrastructure files go into the size
     # distribution and then the key is gone, so no path reaches the block.
@@ -1915,7 +2001,7 @@ def collect(repo: Path, top_files: int = 10) -> dict:
     file_sizes = analyze_file_sizes(all_files, top_n=top_files, extra_files=iac_sized_files)
     tests = analyze_tests(all_files)
     frameworks = analyze_frameworks(root)
-    dependencies = analyze_dependencies(root)
+    dependencies = analyze_dependencies(root, all_files)
     ci = analyze_ci(root)
     hygiene = analyze_hygiene(root, all_files)
     lint = analyze_lint_config(root)
@@ -1937,6 +2023,9 @@ def collect(repo: Path, top_files: int = 10) -> dict:
     test_source_ratio = f"1:{round(non_test_source / spec_count)}" if spec_count > 0 else "0 tests"
 
     return {
+        # Private: read by `extended.from_tree` and removed by the orchestrator before the
+        # block is validated, so it never reaches the measurement.
+        "_languages_outside_tests": sorted(outside_tests),
         "schema_version": "1.0",
         "repo_path": str(root),
         "repo_name": root.name,

@@ -241,13 +241,13 @@ def _read_text(path: Path, cap: int = 200_000) -> str:
     repository, so the file itself being a regular one -- not a link, not a pipe -- is what
     keeps the read inside; `fileguard` checks exactly that.
     """
-    return fileguard.read_text(path, None, cap)
+    return fileguard.read_text(path, None, cap, encoding="utf-8")
 
 
 def _read_json(path: Path):
     """Best-effort read of a small JSON file; a missing or malformed file is `None`, not raised."""
     try:
-        return json.loads(fileguard.read_text(path, None))
+        return json.loads(fileguard.read_text(path, None, encoding="utf-8"))
     except ValueError:
         return None
 

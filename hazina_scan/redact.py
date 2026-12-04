@@ -236,7 +236,13 @@ NAMES_A_TECHNOLOGY = {
 #: Keys carrying the record's own provenance: the content digest, the handle derived from
 #: it, this tool's version, and the repository's name -- which is emitted deliberately, so
 #: that a measurement can be matched back to what it measured.
-IS_PROVENANCE = {"repo_digest", "fake_repo_name", "measurer_version", "real_repo_name"}
+IS_PROVENANCE = {
+    "repo_digest",
+    "fake_repo_name",
+    "measurer_version",
+    "real_repo_name",
+    "root_commit_digests",
+}
 
 #: Keys whose values this tool chose from its own fixed list of words. Nothing in them came
 #: out of the repository.

@@ -35,7 +35,7 @@ def _venv_python(venv: Path) -> Path:
 
 def _read_text(path: Path, cap: int = 200_000) -> str:
     try:
-        return path.read_text(errors="replace")[:cap]
+        return path.read_text(encoding="utf-8", errors="replace")[:cap]
     except OSError:
         return ""
 
@@ -123,6 +123,22 @@ def _run(cmd: list[str], cwd: Path, env: dict, timeout: int) -> tuple[int, str, 
         return 127, f"command not found: {cmd[0]} ({type(exc).__name__})", False
 
 
+def interpreter_for(base_python: str | None = None) -> str:
+    """The interpreter a Python plan builds with: the one runtime resolution matched for the
+    tree, else the one running this process. The one place that choice is made."""
+    return base_python or sys.executable
+
+
+def can_make_venv(interpreter: str, scratch: Path, env: dict) -> bool | None:
+    """Whether `interpreter` has what `-m venv` needs (the `venv` and `ensurepip` modules),
+    asked read-only: it imports them and nothing is made or installed. None when the question
+    could not be asked (it did not start, or ran out of time)."""
+    rc, _log, _timed_out = _run([interpreter, "-c", "import ensurepip, venv"], scratch, env, 30)
+    if rc in (124, 127):
+        return None
+    return rc == 0
+
+
 def plan(
     project,
     scratch: Path,
@@ -145,7 +161,7 @@ def plan(
     """
     root = project.root
     venv = scratch / "venv"
-    interpreter = base_python or sys.executable
+    interpreter = interpreter_for(base_python)
     rc, log, _timed_out = _run(
         [interpreter, "-m", "venv", str(venv)], scratch, env, min(timeout, 300)
     )

@@ -7,7 +7,7 @@ from pathlib import Path
 from hazina_review import prompts, sentences
 from hazina_review.lanes.census import NO_TURN, classify, envelope_error
 from hazina_review.providers import registry
-from hazina_review.providers.ask import Turn, ask, mining_answer
+from hazina_review.providers.ask import Turn, ask, mining_answer, refusal
 
 TASK_TYPES = ("net_new", "agentic", "bug_repair", "repo_evolution")
 COUNT_KEYS = ("total_candidates", *(f"n_{kind}" for kind in TASK_TYPES))
@@ -102,7 +102,8 @@ def why_stopped(turn: Turn, provider: str, seconds: float) -> str:
     if turn.ended == "unstartable":
         return f"{provider} agent could not run: {turn.error}"
     if turn.returncode != 0:
-        return f"{provider} exited {turn.returncode}: {turn.stderr.strip()[:STDERR_QUOTED]}"
+        detail = turn.stderr.strip() or refusal(provider, turn.stdout)
+        return f"{provider} exited {turn.returncode}: {detail[:STDERR_QUOTED]}"
     return f"{provider} agent completed, but could not parse JSON from the agent's output."
 
 

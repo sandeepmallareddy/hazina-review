@@ -51,8 +51,10 @@ review counts, and filtered task descriptions. Other files in reused output fold
 Each repository's `codebase_repos.json` carries a `record_id` that lets us notice files changed
 after they were generated, such as by an accidental edit. Its key ships inside this tool, so it
 does not stop someone who sets out to change the files and recompute the id.
-Repository and owning-company identity fields follow the measurement's identity policy; the zip
-is not a promise of complete anonymity. Model-derived prose is checked for paths, symbols,
+The output names the repository and its company. `real_repo_name` in `codebase_repos.json` and
+`.csv` is `owner/name` from the `origin` remote, or the repository's folder name when there is no
+remote. The folder name is the same one the output folder carries. A name with a slash, a control
+character, a credential shape or over 100 characters is left out (the field is empty). The zip is not anonymous. Model-derived prose is checked for paths, symbols,
 addresses and capitalized names. A lowercase proper name can still resemble an ordinary word.
 Read the sentences in `measurement.json` (`material`) and `codebase_repo_mining.json` before
 sending the zip. Each repository's folder, in the output directory and in the zip, carries the
@@ -84,6 +86,33 @@ Subprocess output is currently captured without a size bound. The build check, o
 default, runs the repository's own install, build and test commands in its checkout with the
 operator's full access and may change that checkout; run it on a throwaway clone, or pass
 `--no-build`.
+
+## Network calls
+
+Besides the model provider and the build check's own installs, a review makes three
+read-only calls from the operator's machine. `--no-remote-probe` turns off all three, and each
+has a timeout; a failure leaves the fields `null` with a reason.
+
+1. `git ls-remote` on the repository's `origin` remote (the first remote when there is no
+   `origin`), run from an empty temporary directory so the repository's own git
+   configuration is never loaded. It runs in the operator's own git environment, so their
+   git login applies.
+2. One anonymous `GET https://api.github.com/repos/<owner>/<repo>`, only when the remote is a
+   GitHub one. It sends no token and no credential of any kind.
+3. The package manager's audit (`npm`, `pnpm`, `yarn`, `composer`, or `pip-audit`), only after
+   a full build check has installed the dependencies. It uses the project's own
+   package-manager settings, so a repository's `.npmrc` can point the audit at a host its
+   owner chose. No operator token is sent (HOME is a scratch folder). What is sent is the
+   dependency names and versions.
+
+A hostile origin URL is a risk to know about: the remote's URL comes from the repository, so
+a repository can make the operator's machine contact a host its owner chose. Over ssh that
+offers the operator's public keys to that host, and the credential helper is asked about it.
+For a repository you do not trust, run with `--no-remote-probe`.
+
+The secret count reads every file in the repository's history, in memory, including
+credential files the model never sees. Only counts leave it: no match is kept, written or
+sent.
 
 ## The progress file and the support log
 
@@ -119,3 +148,20 @@ it is written: the values of the provider's sign-in variables and of any environ
 whose name suggests a credential are removed, as are email addresses and token-shaped strings,
 and the home directory is written as `~`. The log does name repository folders and paths under the home directory, so read it before
 sending it.
+
+## The crash record and the folder lock
+
+If this tool fails (not the repository: this tool), it writes a short record to the support
+log, or to `hazina-review-crash.txt` beside the results when no log was open. It holds: the
+error's type, the function names and line numbers of this tool's own code (never file paths),
+and the error's message with secrets, email addresses, token-shaped strings and the home folder
+taken out and the repository's path written `<repo>` and any other path written `<path>`, cut to at most 200
+characters.
+
+It never holds: your code, paths inside your repositories, secrets, or your home folder path.
+A bare name with no folder in it (such as a missing setting's name) can remain in the message. Read it before sending it.
+
+A run also keeps `hazina-review.lock` in the output folder while it works, holding the process
+number and the computer's name, so a second run cannot use the same folder at once. It is
+removed when the run ends and is never packed into the zip. A lock left by a run that is gone
+is taken over, and the log says so.

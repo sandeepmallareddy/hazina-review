@@ -43,13 +43,17 @@ history remains, every statistic below is measured from its parent instead.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import secrets
+import subprocess
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from hazina_scan import env as scan_env
 from hazina_scan import vocab
-from hazina_scan.env import run_git
+from hazina_scan.env import git_ceiling_seconds, run_git
 
 #: The commit shapes a feature class will accept. A change spread over more than
 #: `MAX_COMMIT_FILES` files, or more than `MAX_TOP_DIRS` top-level directories, is a sweep
@@ -441,6 +445,117 @@ def _iso_days(earlier: str, later: str) -> int | None:
         return None
 
 
+#: Where each host publishes one ref per pull request, in the order they are tried. The ref
+#: appears when the request is opened, so squash-merged, closed and open requests all count.
+_PR_REF_GLOBS = (
+    ("github", "refs/pull/*/head"),
+    ("gitlab", "refs/merge-requests/*/head"),
+    ("bitbucket", "refs/pull-requests/*/from"),
+)
+_LS_REMOTE_TIMEOUT_S = 60
+#: The transports `ls-remote` may use. `ext::` and the other helper-starting ones stay off.
+_LS_REMOTE_PROTOCOLS = "file:git:http:https:ssh"
+#: Variables that would make git open some repository, or read configuration handed to it
+#: by value, instead of the operator's own global files. The probe never inherits them.
+_REPO_SELECTING_ENV = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+    }
+)
+_CONFIG_INJECTING_ENV = (
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+    "GIT_CONFIG_PARAMETERS",
+)
+_SCP_LIKE = re.compile(r"^[^/:]+:")
+
+
+def _probe_failed(reason: str) -> dict:
+    return {"available": False, "reason": reason, "host_style": None, "total": None}
+
+
+def _remote_location(repo: Path, remote_url: str) -> str:
+    """The URL as `ls-remote` will see it from outside the repository: a relative local path
+    is made absolute against the repository, since the call does not run there."""
+    if "://" in remote_url or _SCP_LIKE.match(remote_url) or os.path.isabs(remote_url):
+        return remote_url
+    return str((repo / remote_url).resolve())
+
+
+def count_pull_request_refs(repo: Path) -> dict:
+    """The number of pull requests the remote lists, or why that is not known.
+
+    This is the one network call the measurement makes. It lists ref names on the remote the
+    checkout came from, with the operator's own git login, and reads no pull-request content.
+    A failure is never a zero: `available` is false with a reason from a closed set, and a
+    zero total would mean the host answered and had none (a host that publishes no such
+    refs is reported as `no_pr_refs_published`, not as zero).
+
+    The remote's address is read from the repository's configuration as plain text and
+    given to `git ls-remote` from an empty directory, so the repository's own configuration
+    is never loaded by that git. Its `core.sshCommand`, `url.*.insteadOf`, per-remote
+    `uploadpack` and proxy settings therefore cannot start anything; the operator's global
+    configuration, which holds their real login settings, still applies.
+    """
+    ceiling = git_ceiling_seconds()
+    if ceiling is not None and ceiling <= 0:
+        return _probe_failed("ls_remote_timeout")
+    remotes = run_git(repo, "remote").split()
+    if not remotes:
+        return _probe_failed("no_remote")
+    name = "origin" if "origin" in remotes else remotes[0]
+    remote_url = run_git(repo, "config", "--get", f"remote.{name}.url").strip()
+    if not remote_url or remote_url.startswith("-"):
+        return _probe_failed("ls_remote_refused")
+    location = _remote_location(repo, remote_url)
+
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in _REPO_SELECTING_ENV and not name.startswith(_CONFIG_INJECTING_ENV)
+    }
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+    env["GIT_ALLOW_PROTOCOL"] = _LS_REMOTE_PROTOCOLS
+    with tempfile.TemporaryDirectory(prefix="hazina-probe-") as empty:
+        # Discovery must not climb out of the empty directory into some enclosing repository.
+        env["GIT_CEILING_DIRECTORIES"] = str(Path(empty).parent)
+        for style, glob in _PR_REF_GLOBS:
+            timeout = _LS_REMOTE_TIMEOUT_S
+            if ceiling is not None:
+                timeout = max(1, min(timeout, ceiling))
+            try:
+                # No terminal: stdin is /dev/null and the child has a session of its own, so
+                # ssh cannot open /dev/tty to ask for a passphrase. A timeout kills the group.
+                done = scan_env.run(
+                    ["git", "-c", "core.fsmonitor=false", "ls-remote", "--", location, glob],
+                    domain=scan_env.STATIC,
+                    cwd=empty,
+                    env=env,
+                    timeout=timeout,
+                    encoding="utf-8",
+                )
+            except subprocess.TimeoutExpired:
+                return _probe_failed("ls_remote_timeout")
+            except OSError:
+                return _probe_failed("ls_remote_failed")
+            if done.returncode != 0:
+                # The remote refused, or could not be reached: about the remote, so the
+                # other host styles are not tried.
+                return _probe_failed("ls_remote_refused")
+            refs = [line for line in done.stdout.splitlines() if line.strip()]
+            if refs:
+                return {"available": True, "reason": None, "host_style": style, "total": len(refs)}
+    return _probe_failed("no_pr_refs_published")
+
+
 def aggregate_repo_stats(repo: Path, anon: dict | None = None) -> dict:
     """The repository-wide block: size, age, authorship, convention, releases.
 
@@ -455,18 +570,18 @@ def aggregate_repo_stats(repo: Path, anon: dict | None = None) -> dict:
     total = run_git(repo, "rev-list", "--count", ref, quotepath_false=False).strip()
     total_commits = int(total) if total.isdigit() else 0
 
-    # `--max-count` is applied before `--reverse`, so the two cannot be combined to find
-    # the root commit. The rev-list root finder is exact and costs one call.
-    roots = (
-        run_git(repo, "rev-list", "--max-parents=0", ref, quotepath_false=False)
-        .strip()
-        .splitlines()
+    # History starts at the 1st-percentile commit date rather than at a root commit. A root's
+    # author date is whatever its clock said, and `rev-list` names roots newest first, so a
+    # grafted history or a single backdated commit would set the start. Under 100 commits the
+    # index is 0, which is simply the earliest commit; beyond that, a handful of early
+    # outliers are skipped. Epoch seconds are sorted, not the offset-carrying ISO strings,
+    # whose text order is not time order; the result is written in UTC.
+    epochs = sorted(
+        int(line)
+        for line in run_git(repo, "log", "--pretty=format:%at", ref, quotepath_false=False).split()
+        if line.isdigit()
     )
-    first = (
-        run_git(repo, "log", "-1", "--pretty=format:%aI", roots[0], quotepath_false=False).strip()
-        if roots
-        else ""
-    )
+    first = datetime.fromtimestamp(epochs[len(epochs) // 100], UTC).isoformat() if epochs else ""
     last = run_git(repo, "log", "-1", "--pretty=format:%aI", ref, quotepath_false=False).strip()
 
     authors = _author_rows(repo, ref)

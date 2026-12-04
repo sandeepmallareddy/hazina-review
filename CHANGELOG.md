@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Changed
+
+- A crash in this tool leaves a record in `hazina-review-log.txt`: the error's type, the frames of
+  our own code (no file paths) and a short scrubbed message. A crash outside a repository ends
+  the run with exit code 3, and writes `hazina-review-crash.txt` when no log was opened.
+- The repository's real name (`owner/repo` from the `origin` remote, else the folder name) is
+  in `real_repo_name` in `codebase_repos.json` and `.csv`, and the closing line names it. The
+  anonymity wording is gone from the documents. A bare folder name is only a label; the
+  quality inbox keys a repository on `owner/repo`.
+- Build fields: `tests_collected`, `tests_passed`, `tests_failed`, `test_pass_rate` and
+  `build_host_os`. More languages and file kinds are recognised. Model calls run with a fixed
+  tool list.
+
+### Added
+
+- Startup checks of the machine and of each clone, one line each in the checklist and the log.
+  Warnings, none of which stops a run: under 2 GB free in the output folder (under 5 GB in the
+  temp folder with `--build full`), under 2 GB of free memory, an `origin` host that does not
+  answer in 3 seconds (only with remote probes on), and a shallow or partial clone, LFS
+  pointers or submodules not checked out, each with its fix. Refused: under 200 MB free in the
+  output folder, and a git older than 2.22.
+- A startup warning for each tool a repository needs that this machine lacks (Node, Java and
+  so on, or a version outside the declared window), and for project kinds the build check does
+  not build (Flutter). It asks the build check's own questions, read-only, so the answer
+  matches what the build later does. Missing `pip-audit` is one warning when remote probes are
+  on. Nothing is installed or written; only version commands run; `--no-build` skips it.
+- During a run: Ctrl-C, SIGTERM and SIGHUP (a closed terminal) all end the model sessions this
+  run started, save progress, and print and log the resume command. A full disk and too little memory each get a plain message
+  naming the fix; a full disk stops the batch. A repository is saved as `started` before it
+  begins, so a run killed by the system is found on `--resume`, tried once more, and then
+  skipped with the advice to run it alone with `--build discover`. The log notes when the
+  computer seems to have slept (more than five minutes).
+- After each repository the screen lists what was left empty and why (the first five; the rest
+  are in `hazina-review-log.txt`), and the log records every one. Things you switched off are
+  logged as "left empty by your choice" and not shown. A build that could not run on this
+  machine names the toolchain, missing or the wrong version.
+- New blocks in `measurement.json`: `ext_signals.sourcing`, `ext_signals.authenticity`,
+  `git.pull_requests` and `ext_signals.extended` (code from before 2022-12, copies and forks,
+  secret and binary counts across history, ticket references, application layers, licence,
+  copyleft dependencies, bus factor and vulnerable dependencies, each `null` with a reason
+  when not measured). Counts, flags and digests only; no secret text is kept.
+- One run at a time in an output folder: a lock file (`hazina-review.lock`, never packed) holds
+  the process and computer; a second run refuses with "another hazina-review run is using this
+  folder" and touches none of the first run's files. A lock left by a run that is gone is taken
+  over and logged, so it never blocks `--resume`. A progress file that cannot be read now names
+  the command that starts fresh: `hazina-review <the same repositories> --out <a new folder>`.
+- README: "If it stops" lists every new message and its fix, and the exit codes (0 done, 1 some
+  repository not complete, 2 refused or stopped early, 3 crashed). SECURITY.md says what a crash
+  record holds and never holds.
+- Three read-only network calls: `git ls-remote` on the origin, one anonymous GitHub API GET
+  (GitHub remotes only), and the package manager's audit after a full build. `--no-remote-probe`
+  turns all three off. See SECURITY.md.
+- Startup check: a warning when the Python the build would use cannot make a virtual
+  environment (on Debian or Ubuntu, `python3-venv` or `python3.X-venv`), so the empty build results are known up front.
+
+### Fixed
+
+- Ctrl-C while the startup model check is running now ends that model session too.
+- A crash message holding a path with spaces, or a relative path, no longer leaks the words after
+  the first space; the crash file keeps single line endings on Windows.
+
 ## [0.1.6] - 2026-10-15
 
 ### Security
@@ -27,6 +90,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.1.4] - 2026-10-01
 
 ### Fixed
+
+- A startup check that fails on its own no longer stops a run: it is listed as skipped, with
+  the kind of failure. A repository's list of empty fields that cannot be made no longer costs
+  its finished result, and a crash after a review no longer leaves it marked as begun.
+- The crash record keeps no paths at all (`<repo>` and `<path>`), and is never
+  written through a symbolic link. The pip-audit search ignores relative PATH entries.
+- A host that has no remote, is not GitHub, or does not publish pull-request references is
+  logged as empty but no longer listed on the screen.
 
 - On Windows every repository ended "this tool failed: ValueError" and its result went out
   without a record id: the output files were written with Windows line endings, which the

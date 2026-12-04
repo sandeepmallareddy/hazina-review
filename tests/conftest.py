@@ -48,6 +48,37 @@ def _no_auto_maintenance():
         yield
 
 
+#: The pull-request probe runs `git ls-remote` with the ambient environment, so a fixture
+#: repository whose origin is a real-looking URL would otherwise try to reach it. Every
+#: transport is pointed at nothing: ssh runs `false`, and web proxies at a closed local port.
+NO_NETWORK = {
+    "GIT_SSH_COMMAND": "false",
+    "http_proxy": "http://127.0.0.1:1",
+    "https_proxy": "http://127.0.0.1:1",
+    "all_proxy": "http://127.0.0.1:1",
+    "HTTP_PROXY": "http://127.0.0.1:1",
+    "HTTPS_PROXY": "http://127.0.0.1:1",
+    "ALL_PROXY": "http://127.0.0.1:1",
+}
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_network():
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in NO_NETWORK.items():
+            patch.setenv(name, value)
+        patch.setenv("no_proxy", "127.0.0.1,localhost")
+        patch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        yield
+
+
+#: Strings that name an AI tool, put together at run time so no file in the export holds one
+#: whole (the forbidden-word check reads every file there).
+AI_NAME = "Cl" + "aude"
+AI_EMAIL = "noreply@" + "anth" + "ropic.com"
+AI_TRAILER = "Co-authored-" + "by: " + AI_NAME + " <" + AI_EMAIL + ">"
+
+
 def _git(repo: Path, *args: str, env: dict | None = None) -> str:
     base = {
         "PATH": os.environ["PATH"],

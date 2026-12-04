@@ -66,6 +66,8 @@ class Provider:
     api_keys: tuple[str, ...] = ()
     #: The name a person knows the service by, for the messages they read.
     display: str = ""
+    #: The oldest version of the command that offers every required flag, or "" when unknown.
+    minimum: str = ""
 
     def lacking(self, help_text: str) -> tuple[str, ...]:
         """The isolation flags that `help_text` does not list as flags in their own right."""
@@ -96,7 +98,21 @@ _KNOWN = (
             "--strict-mcp-config",
             # The turn is not saved as a session, so no transcript of it stays on disk.
             "--no-session-persistence",
+            # A turn has nobody to ask, so a tool outside the grant is refused and never
+            # waits for an answer, whatever mode the operator's own settings name.
+            "--permission-mode",
+            "dontAsk",
         ),
+        required=(
+            "--safe-mode",
+            "--restricted",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--permission-mode",
+            # Offers the model only the tools named; see `tool_surface_flags`.
+            "--tools",
+        ),
+        minimum="2.1.248",
         default_model="claude-opus-5",
         status=("auth", "status", "--json"),
         status_key="loggedIn",
@@ -204,6 +220,7 @@ def _help_text(executable: str, probe: tuple[str, ...]) -> str:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 timeout=_HELP_SECONDS,
                 shell=False,
@@ -247,6 +264,7 @@ def sandbox_reads(executable: str, check: tuple[str, ...]) -> bool:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 timeout=_HELP_SECONDS,
                 shell=False,
@@ -348,6 +366,7 @@ def signed_in(provider: str, executable: str, *, operator_env: bool = False) -> 
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 timeout=_HELP_SECONDS,
                 shell=False,
@@ -368,6 +387,15 @@ def signed_in(provider: str, executable: str, *, operator_env: bool = False) -> 
     return None
 
 
+def floor_hint(provider: str) -> str:
+    """` (version 2.1.248 or later)`-style words for a message, or nothing when unknown."""
+    return _floor(_known(provider))
+
+
+def _floor(known: Provider) -> str:
+    return f" (version {known.minimum} or later)" if known.minimum else ""
+
+
 def isolation_flags(provider: str, executable: str) -> list[str]:
     """The flags every turn is started with, or a stop when the installed command lacks one."""
     known = _known(provider)
@@ -376,9 +404,10 @@ def isolation_flags(provider: str, executable: str) -> list[str]:
         raise ProviderNotIsolated(
             f"the installed `{provider}` command does not offer {', '.join(absent)}. This tool "
             f"requires those controls before starting a turn, so the measured repository cannot "
-            f"configure its own measurement. "
-            f"Upgrade the command to a version that offers every one of them, then run this "
-            f"again."
+            f"configure its own measurement, and the permission settings on this machine "
+            f"would decide which tools the model may call. "
+            f"Upgrade the command to a version that offers every one of them{_floor(known)}, "
+            f"then run this again."
         )
     if sandbox_works(provider, executable) is False:
         raise ProviderSandboxBroken(

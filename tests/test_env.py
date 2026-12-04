@@ -1,3 +1,5 @@
+import os
+import signal
 import subprocess
 import sys
 
@@ -76,3 +78,36 @@ def test_model_domain_still_refuses_a_denied_passthrough(monkeypatch):
 def test_model_domain_does_not_get_the_build_quiet_settings(monkeypatch):
     built = env.build_env(domain=env.MODEL)
     assert "CI" not in built
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs SIGALRM and process groups")
+def test_ctrl_c_during_a_command_ends_the_child(recwarn):
+    started: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def spy(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        started.append(proc)
+        return proc
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt
+
+    old = signal.signal(signal.SIGALRM, interrupt)
+    subprocess.Popen = spy
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.5)
+        with pytest.raises(KeyboardInterrupt):
+            env.run(["sleep", "30"], domain=env.STATIC, timeout=60)
+    finally:
+        subprocess.Popen = real_popen
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    (proc,) = started
+    try:
+        # Gone and reaped within a couple of seconds: it was not left to run its 30.
+        assert proc.wait(timeout=3) is not None
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        pytest.fail("the child was still running after Ctrl-C")
+    assert proc.stdout.closed and proc.stderr.closed

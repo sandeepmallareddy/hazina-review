@@ -103,6 +103,15 @@ P = PROVIDERS[0]
         ),
         (Turn("exited", 2), f"{P} exited 2: "),
         (Turn("exited", 1, "", "  rate limit reached  "), f"{P} exited 1: rate limit reached"),
+        (
+            Turn("exited", 1, json.dumps({"result": " plan ran out "}), ""),
+            f"{P} exited 1: plan ran out",
+        ),
+        (Turn("exited", 1, " plain words ", ""), f"{P} exited 1: plain words"),
+        (
+            Turn("exited", 1, json.dumps({"result": "from stdout"}), "from stderr"),
+            f"{P} exited 1: from stderr",
+        ),
         (Turn("exited", 1, "", "x" * 400), f"{P} exited 1: {'x' * 300}"),
         (
             # a refusal on a clean exit is not read here: nothing parsed, and that is all

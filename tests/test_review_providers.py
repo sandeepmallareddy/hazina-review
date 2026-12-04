@@ -1,4 +1,7 @@
+import json
+import os
 import subprocess
+import sys
 
 import pytest
 
@@ -10,7 +13,14 @@ FIRST = registry.PROVIDERS[0]
 SECOND = registry.PROVIDERS[1]
 _SANDBOX_READS = registry.sandbox_reads
 _HELP_OF = registry.help_of
-REQUIRED = ("--safe-mode", "--restricted", "--strict-mcp-config", "--no-session-persistence")
+REQUIRED = (
+    "--safe-mode",
+    "--restricted",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--permission-mode",
+    "--tools",
+)
 EVERY_FLAG = "\n".join(f"  {flag}   what it does" for flag in REQUIRED)
 
 
@@ -84,7 +94,10 @@ def test_cli_without_the_required_flags_stops_the_run(monkeypatch):
 
 def test_every_flag_is_required_and_every_flag_is_returned(monkeypatch):
     monkeypatch.setattr(registry, "_help_text", lambda *a: EVERY_FLAG)
-    assert registry.isolation_flags(FIRST, f"/usr/bin/{FIRST}") == list(REQUIRED)
+    assert registry.isolation_flags(FIRST, f"/usr/bin/{FIRST}") == list(
+        registry._known(FIRST).isolation
+    )
+    assert registry._known(FIRST).isolation[-2:] == ("--permission-mode", "dontAsk")
 
 
 @pytest.mark.parametrize("absent", REQUIRED)
@@ -95,6 +108,14 @@ def test_a_cli_lacking_any_one_flag_stops_the_run_and_is_told_which(monkeypatch,
         registry.isolation_flags(FIRST, f"/usr/bin/{FIRST}")
     said = str(exc.value)
     assert f"does not offer {absent}." in said and "upgrade" in said.lower()
+    assert "2.1.248" in said
+    # The operator's own permission settings are named as a second thing the flags guard against.
+    assert "permission settings" in said and "which tools" in said
+
+
+def test_every_flag_in_the_isolation_argv_is_required():
+    known = registry._known(FIRST)
+    assert {a for a in known.isolation if a.startswith("--")} <= set(known.required)
 
 
 def test_what_a_help_text_lacks_is_answered_without_starting_anything(monkeypatch):
@@ -258,3 +279,88 @@ def test_only_the_second_provider_gets_a_note_ahead_of_its_prompts():
     # it names the shell as the way to read, and says git and changes are not wanted
     assert "shell" in note and "cat" in note and "git" in note
     assert note.endswith("\n\n")
+
+
+@pytest.mark.parametrize(
+    ("grant", "flags"),
+    [
+        ("Read Grep Glob", ["--tools", "Read,Grep,Glob"]),
+        ("Read", ["--tools", "Read"]),
+        ("", ["--tools", ""]),
+    ],
+)
+def test_the_tool_surface_is_the_grant_with_commas(grant, flags):
+    from hazina_review.providers import ask
+
+    assert ask.tool_surface_flags(FIRST, grant) == flags
+
+
+def test_a_provider_that_is_bounded_by_its_sandbox_takes_no_tool_flags():
+    from hazina_review.providers import ask
+
+    assert ask.tool_surface_flags(SECOND, "Read Grep Glob") == []
+
+
+def test_the_turn_environment_names_who_the_operator_is(monkeypatch):
+    monkeypatch.setenv("USER", "someone")
+    monkeypatch.setenv("LOGNAME", "someone")
+    env = registry.provider_env(FIRST)
+    assert env["USER"] == "someone" and env["LOGNAME"] == "someone"
+
+
+_C_LOCALE_GIT = r"""
+import json, os, subprocess, sys, stat
+from pathlib import Path
+from hazina_review.providers import registry
+from hazina_scan import env
+
+repo = Path(sys.argv[1])
+def git(*args, message=None):
+    subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True,
+                   env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull,
+                        "GIT_CONFIG_SYSTEM": os.devnull,
+                        "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@x.invalid",
+                        "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@x.invalid"})
+git("init", "-q")
+(repo / "f.txt").write_text("x", encoding="utf-8")
+git("add", "f.txt")
+git("commit", "-q", "-F", str(repo / "utf8.bin"))
+(repo / "f.txt").write_text("y", encoding="utf-8")
+git("-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "-a", "-F", str(repo / "msg.bin"))
+tool = repo / "fake-cli"
+tool.write_bytes("#!/bin/sh\nprintf '%s\\n' 'caf\u00e9 --safe-mode'\n".encode())
+tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+print(json.dumps({
+    "log": env.run_git(repo, "log", "--format=%s").splitlines(),
+    "help": registry._help_text(str(tool), ("--help",)).strip(),
+}))
+"""
+
+
+def test_git_and_the_help_probe_decode_utf_8_under_the_c_locale(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    # One commit message is Latin-1 bytes git was told are Latin-1 and so stored as they are.
+    (repo / "msg.bin").write_bytes(b"caf\xe9 latin one")
+    (repo / "utf8.bin").write_bytes("caf\u00e9 utf8".encode())
+    script = tmp_path / "script.py"
+    script.write_text(_C_LOCALE_GIT, encoding="utf-8")
+    child_env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+    done = subprocess.run(
+        [sys.executable, str(script), str(repo)],
+        capture_output=True,
+        text=True,
+        env=child_env,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout)
+    # git re-encodes to UTF-8 on output, so a Latin-1 message arrives as UTF-8 too.
+    assert seen["log"] == ["café latin one", "café utf8"]
+    assert seen["help"] == "café --safe-mode"

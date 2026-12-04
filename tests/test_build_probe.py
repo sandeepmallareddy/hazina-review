@@ -88,6 +88,7 @@ def _planner(project, scratch: Path, env: dict, timeout: int, restore: list) -> 
         "collect3": "print('collected 3 items')",
         "collect0": "print('collected 0 items')",
         "pass3": "print('===== 3 passed in 0.10s =====')",
+        "pass3_fail1": "print('===== 1 failed, 3 passed in 0.10s ====='); import sys; sys.exit(1)",
         "pass3_cov": _writes_coverage(coverage_file, "===== 3 passed in 0.10s ====="),
     }
     plan: dict = {
@@ -482,6 +483,11 @@ EXPECTED_KEYS = {
     "repair_refused_n",
     "repair_rejected_source_edit_n",
     "repair_seconds",
+    "tests_collected",
+    "tests_passed",
+    "tests_failed",
+    "test_pass_rate",
+    "build_host_os",
 }
 
 
@@ -510,7 +516,14 @@ def test_the_emitted_key_set_is_exactly_the_declared_one(monkeypatch, tmp_path, 
 
 def test_an_empty_tree_reports_no_build_definition(tmp_path):
     block = probe.collect(tmp_path, level="full", budget_seconds=60)
-    assert set(block) == EXPECTED_KEYS
+    # Nothing was probed, so the host and test-count fields are left out.
+    assert set(block) == EXPECTED_KEYS - {
+        "tests_collected",
+        "tests_passed",
+        "tests_failed",
+        "test_pass_rate",
+        "build_host_os",
+    }
     assert block["build_attempted"] is False
     assert block["toolchain"] is None
     assert block["install_ok"] is False
@@ -675,3 +688,136 @@ def test_go_coverage_is_read_at_full_reporter_precision(monkeypatch, tmp_path):
     assert covered is None
     assert total is None
     assert method == "go test -coverprofile"
+
+
+# --- test counts and host ----------------------------------------------------------------
+
+
+def test_a_full_run_reports_pass_counts_and_the_rate(fake_ecosystems, tmp_path):
+    _project(
+        tmp_path,
+        ".",
+        {"install": "ok", "build": "ok", "discover": "collect3", "test": "pass3_fail1"},
+    )
+    block = probe.collect(tmp_path, level="full", timeout=30, budget_seconds=120)
+    assert block["tests_passed"] == 3
+    assert block["tests_failed"] == 1
+    assert block["test_pass_rate"] == 0.75
+    assert block["tests_collected"] == 3
+
+
+def test_a_discover_run_reports_collected_but_no_pass_counts(fake_ecosystems, tmp_path):
+    _project(
+        tmp_path,
+        ".",
+        {"install": "ok", "build": "ok", "discover": "collect3", "test": "pass3"},
+    )
+    block = probe.collect(tmp_path, level="discover", timeout=30, budget_seconds=120)
+    assert block["tests_collected"] == 3
+    assert block["tests_passed"] is None
+    assert block["tests_failed"] is None
+    assert block["test_pass_rate"] is None
+
+
+def test_collected_skips_a_project_that_did_not_count_and_sums_the_rest(fake_ecosystems, tmp_path):
+    _project(
+        tmp_path, "a", {"install": "ok", "build": "ok", "discover": "collect3", "test": "pass3"}
+    )
+    _project(tmp_path, "b", {"install": "ok", "build": "ok", "test": "pass3"}, eco=FAKE[1])
+    block = probe.collect(tmp_path, level="discover", timeout=30, budget_seconds=120)
+    assert block["tests_collected"] == 3
+
+
+@pytest.mark.parametrize(
+    ("platform", "name"),
+    [
+        ("linux", "linux"),
+        ("linux2", "linux"),
+        ("darwin", "darwin"),
+        ("win32", "windows"),
+        ("cygwin", "windows"),
+        ("msys", "windows"),
+        ("freebsd14", "other"),
+        ("sunos5", "other"),
+    ],
+)
+def test_the_host_name_follows_sys_platform(monkeypatch, platform, name):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert probe._host_os() == name
+
+
+# --- reading as UTF-8 whatever the locale ------------------------------------------------
+
+_C_LOCALE_SCRIPT = r"""
+import json, sys
+from pathlib import Path
+from hazina_scan import env
+from hazina_scan.build import discover, probe, runtime
+from hazina_scan.build.ecosystems import node, python
+
+root = Path(sys.argv[1])
+(root / "note.txt").write_text("café", encoding="utf-8")
+(root / "data.json").write_text(json.dumps({"k": "café"}, ensure_ascii=False), encoding="utf-8")
+(root / "pyproject.toml").write_text("# café", encoding="utf-8")
+(root / "package.json").write_text(json.dumps({"k": "café"}, ensure_ascii=False), encoding="utf-8")
+seen = {
+    "runtime_text": runtime._text(root / "note.txt"),
+    "discover_text": discover._read_text(root / "note.txt"),
+    "discover_json": discover._read_json(root / "data.json")["k"],
+    "probe_json": probe._read_json(root / "data.json")["k"],
+    "python_text": python._read_text(root / "pyproject.toml"),
+    "node_text": node._read_text(root / "package.json"),
+    "node_json": node._read_json(root / "package.json")["k"],
+}
+print(json.dumps(seen))
+"""
+
+
+def test_every_build_reader_decodes_utf_8_under_the_c_locale(tmp_path):
+    import os
+    import subprocess
+
+    child_env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+    }
+    script = tmp_path / "reader_script.py"
+    script.write_text(_C_LOCALE_SCRIPT, encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    done = subprocess.run(
+        [sys.executable, str(script), str(work)],
+        capture_output=True,
+        text=True,
+        env=child_env,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout)
+    assert seen["runtime_text"] == "café"
+    assert seen["discover_text"] == "café"
+    assert seen["discover_json"] == "café"
+    assert seen["probe_json"] == "café"
+    assert seen["python_text"] == "# café"
+    assert "café" in seen["node_text"]
+    assert seen["node_json"] == "café"
+
+
+def test_the_runtime_version_probe_asks_for_utf_8(monkeypatch):
+    import subprocess
+
+    from hazina_scan.build import runtime
+
+    asked = {}
+
+    def fake(argv, **options):
+        asked.update(options)
+        return subprocess.CompletedProcess(argv, 0, "Python 3.11.4", "")
+
+    monkeypatch.setattr(runtime, "_run_probe", fake)
+    version = runtime._probe_version(Path("python3"), "python", {}, [1])
+    assert version == (3, 11, 4)
+    assert asked["encoding"] == "utf-8"

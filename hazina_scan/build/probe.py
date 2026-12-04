@@ -40,6 +40,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -575,7 +576,7 @@ def declares_private_registry(repo: Path) -> bool:
         path = repo / name
         if not fileguard.is_regular_file(path, repo):
             continue
-        body = fileguard.read_text(path, repo, 20000)
+        body = fileguard.read_text(path, repo, 20000, encoding="utf-8")
         if pattern.search(body):
             hosts = re.findall(r"https?://([^/\s\"']+)", body)
             if not hosts or any(not _PUBLIC_INDEX.search(h) for h in hosts):
@@ -853,7 +854,7 @@ def _as_commands(harness) -> list[list[str]]:
 
 def _read_json(path: Path):
     try:
-        return json.loads(fileguard.read_text(path, None))
+        return json.loads(fileguard.read_text(path, None, encoding="utf-8"))
     except ValueError:
         return None
 
@@ -1829,6 +1830,19 @@ def _aggregate(records: list[dict], discovery: dict, level: str = "full") -> dic
         "n_tests_collected": sum(int(r["n_tests_collected"] or 0) for r in required) or None,
         "n_passed": n_passed if level == "full" else None,
         "n_failed": n_failed if level == "full" else None,
+        # Unlike `n_tests_collected`, a project that counted nothing is skipped here, and the
+        # total is null only when no project counted at all.
+        "tests_collected": (
+            sum(int(r["n_tests_collected"]) for r in required if r["n_tests_collected"] is not None)
+            if any(r["n_tests_collected"] is not None for r in required)
+            else None
+        ),
+        # Pass and fail totals are only believable when a suite ran, every required project
+        # either passed its test phase or declared no tests, and each project that ran reported
+        # both counts. Internal: never emitted.
+        "test_counts_known": bool(ran)
+        and all(_phase_status(r, "test") in ("passed", "no_tests") for r in required)
+        and all(r["n_passed"] is not None and r["n_failed"] is not None for r in ran),
         "coverage_pct": coverage_pct,
         "coverage_projects_measured": len(cov),
         "coverage_projects_expected": len(expected),
@@ -1906,6 +1920,18 @@ _REPAIR_NOT_OFFERED = {
     "repair_rejected_source_edit_n": None,
     "repair_seconds": None,
 }
+
+
+def _host_os() -> str:
+    """The operating system this probe ran on, as one of a closed set of names."""
+    name = sys.platform
+    if name.startswith("linux"):
+        return "linux"
+    if name == "darwin":
+        return "darwin"
+    if name.startswith(("win", "cygwin", "msys")):
+        return "windows"
+    return "other"
 
 
 def _finalise(
@@ -2245,6 +2271,20 @@ def _probe_tree(
         )
     result = _finalise(
         out, cls, install_ok, build_ok, discovered, ran, timed_out, aggregate["n_passed"] or 0
+    )
+    counted = (
+        result.get("build_and_tests_ran") is True
+        and level == "full"
+        and aggregate.get("test_counts_known") is True
+    )
+    passed = aggregate["n_passed"] if counted else None
+    failed = aggregate["n_failed"] if counted else None
+    result["tests_passed"] = passed
+    result["tests_failed"] = failed
+    result["tests_collected"] = aggregate.get("tests_collected")
+    result["build_host_os"] = _host_os()
+    result["test_pass_rate"] = (
+        round(passed / (passed + failed), 4) if counted and (passed or 0) + (failed or 0) else None
     )
     aggregate["observed_runnability"] = result["observed_runnability"]
     return result

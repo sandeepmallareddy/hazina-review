@@ -1,4 +1,4 @@
-from hazina_scan import tree
+from hazina_scan import fileguard, tree
 from tests.conftest import PY_FILES
 
 
@@ -78,7 +78,7 @@ NODE_FILES = {
 
 def test_node_dependencies(repo_builder):
     repo = repo_builder(NODE_FILES)
-    deps = tree.analyze_dependencies(repo)
+    deps = tree.analyze_dependencies(repo, tree.walk_source_files(repo))
     # The package manager is reported as the family that reads the manifest, because
     # package.json alone does not say which of the three installed it.
     assert deps["package_managers"] == ["npm/yarn/pnpm"]
@@ -213,3 +213,108 @@ def test_ci_follows_indirections_and_skips_disabled_steps(repo_builder):
     assert ci["runs_tests"] is True and ci["runs_typecheck"] is True
     # The only lint command in the file is behind `if: false`, so it does not run.
     assert ci["runs_lint"] is False
+
+
+# ---------------------------------------------------------------------------
+# Version 2 language and file tables
+# ---------------------------------------------------------------------------
+
+
+def test_new_languages_count_under_their_names(repo_builder):
+    repo = repo_builder(
+        {
+            "a.cob": "IDENTIFICATION DIVISION.\n",
+            "b.f08": "program p\nend program\n",
+            "c.vb": "Module M\nEnd Module\n",
+            "d.cs": "class D {}\n",
+            "e.zig": "const x = 1;\n",
+        }
+    )
+    counts = tree.analyze_languages(tree.walk_source_files(repo))["file_count_by_language"]
+    assert counts == {
+        "COBOL": 1,
+        "Fortran": 1,
+        "Visual Basic": 1,
+        "C#": 1,
+        "Zig": 1,
+    }
+
+
+def test_cls_and_frm_count_only_with_a_vb6_header(repo_builder):
+    repo = repo_builder(
+        {
+            "vb.cls": "VERSION 1.0 CLASS\nBEGIN\nEND\n",
+            "bom.frm": "\ufeffversion 5.00\nBegin Form\n",
+            "paper.cls": "\\ProvidesClass{paper}\n\\LoadClass{article}\n",
+            "table.frm": "not a version line\n",
+        }
+    )
+    files = tree.walk_source_files(repo)
+    counts = tree.analyze_languages(files)["file_count_by_language"]
+    assert counts == {"Visual Basic": 2}
+    assert tree.analyze_file_sizes(files)["total_source_files"] == 2
+
+
+def test_names_are_found_without_regard_to_case(repo_builder):
+    repo = repo_builder(
+        {"PULUMI.yaml": "name: x\n", "DockerFile": "FROM x\n", "readme.MD": "# x\n"}
+    )
+    assert tree.ci_path(repo, "Pulumi.yaml") == repo / "PULUMI.yaml"
+    assert tree.ci_path(repo, "Dockerfile") == repo / "DockerFile"
+    assert tree.ci_path(repo, "absent.txt") == repo / "absent.txt"
+    assert tree.analyze_documentation(repo)["readme"] == "README.md"
+    assert (
+        tree.analyze_reproducibility(repo, tree.walk_source_files(repo))["has_dockerfile"] is True
+    )
+
+
+def test_exact_name_wins_over_a_case_variant(repo_builder):
+    repo = repo_builder({"README.md": "# exact\n", "readme.md": "# other\n"})
+    assert tree.ci_path(repo, "README.md") == repo / "README.md"
+
+
+def test_case_lookup_never_follows_a_link(repo_builder, tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "workflows").mkdir(parents=True)
+    repo = repo_builder({"x.py": "x = 1\n"})
+    (repo / ".GITHUB").symlink_to(outside, target_is_directory=True)
+    found = tree.ci_path(repo, ".github", "workflows")
+    assert not fileguard.is_directory(found, repo)
+
+
+def _lock(entries: int) -> str:
+    packages = ",".join(f'"node_modules/p{i}":{{"version":"1.0.{i}"}}' for i in range(entries))
+    return '{"lockfileVersion":3,"packages":{"":{},' + packages + "}}"
+
+
+def test_every_walked_lockfile_is_listed_and_counted_whole(repo_builder):
+    big = _lock(30_000)
+    assert len(big) > 1_000_000
+    repo = repo_builder(
+        {
+            "a/package-lock.json": _lock(2),
+            "b/package-lock.json": big,
+            "vendor/package-lock.json": _lock(5),
+            "node_modules/x/yarn.lock": "a@1:\n  version 1\n",
+            ".github/yarn.lock": 'left@1:\n  version "1"\n',
+            "x.py": "x = 1\n",
+        }
+    )
+    deps = tree.analyze_dependencies(repo, tree.walk_source_files(repo))
+    assert deps["lockfiles_found"] == [
+        ".github/yarn.lock",
+        "a/package-lock.json",
+        "b/package-lock.json",
+    ]
+    assert deps["total_transitive_deps"] >= 30_002
+
+
+def test_health_scan_reads_past_two_hundred_files_in_path_order(tmp_path):
+    files = []
+    for i in range(250):
+        path = tmp_path / f"f{i:03d}.py"
+        path.write_text("x = 1\n")
+        files.append((path, path.name))
+    (tmp_path / "f249.py").write_text('@app.get("/health")\nimport prometheus_client\n')
+    block = tree.analyze_observability(tmp_path, files)
+    assert block["has_health_endpoint"] is True and block["has_metrics"] is True

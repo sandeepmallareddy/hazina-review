@@ -14,40 +14,53 @@ version's local files.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import platform
 import re
 import shlex
+import socket
 import stat
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from hazina_review import __version__
 from hazina_review.providers import registry
-from hazina_scan import orchestrator
+from hazina_scan import notes, orchestrator
 
 PROGRESS_NAME = "hazina-review-progress.json"
+#: Held in the output folder while a run uses it; never packed, never one of the four files.
+LOCK_NAME = "hazina-review.lock"
 LOG_NAME = "hazina-review-log.txt"
+#: Where a crash that happened before any log was opened is written.
+CRASH_NAME = "hazina-review-crash.txt"
 SUPPORT_ADDRESS = "partners@hazinalabs.com"
 PROGRESS_FORMAT = 1
 
 DONE = "done"
 INCOMPLETE = "incomplete"
 NOT_STARTED = "not started"
+#: Saved before a repository begins: a run that is killed cannot log, but this stays behind.
+STARTED = "started"
 
 #: Kinds of this module's own, beside the census's failure kinds.
 NOT_ISOLATED = "not_isolated"
 INTERRUPTED = "interrupted"
 ERROR = "error"
 GONE = "gone"
+KILLED = "killed"
+DISK_FULL = "disk_full"
+OUT_OF_MEMORY = "out_of_memory"
 
 #: Problems that would meet every repository the same way: carrying on would only turn the
 #: rest of the batch into rows that say nothing, some of them billed.
-STOP_KINDS = ("rate_limited", "auth", "model_unavailable", "cli_missing", NOT_ISOLATED)
+STOP_KINDS = ("rate_limited", "auth", "model_unavailable", "cli_missing", NOT_ISOLATED, DISK_FULL)
 
 #: How the build check is sized, as the scanner sizes it, and the level a run that recorded
 #: none of them ran at: a run started before the build check was part of a review.
@@ -57,6 +70,8 @@ BUILD_OPTIONS = {
     "full_attempt_seconds": orchestrator.DEFAULT_FULL_ATTEMPT_SECONDS,
     "timeout_build": orchestrator.DEFAULT_TIMEOUT_BUILD,
     "max_build_projects": orchestrator.DEFAULT_MAX_BUILD_PROJECTS,
+    # Not a build size, but recorded and resumed the same way.
+    "no_remote_probe": False,
 }
 
 #: The options a run is started with, recorded so a resumed run uses the same ones.
@@ -202,12 +217,155 @@ def reason(kind: str | None, provider: str, model: str | None) -> str:
         INTERRUPTED: "the run was stopped with Ctrl-C",
         ERROR: "this tool ran into an unexpected problem",
         GONE: "its folder is no longer there",
+        KILLED: (
+            "the last two tries stopped without finishing, possibly killed by the system; "
+            "run it alone with --build discover"
+        ),
+        DISK_FULL: "the disk was full",
+        OUT_OF_MEMORY: "the computer ran out of memory",
         "nothing_to_read": "there was nothing committed to read",
         "copy_incomplete": "the temporary copy of the repository came out incomplete",
         BUILD_TIMED_OUT: "the build check ran out of time",
         BUILD_UNAVAILABLE: "the build check could not be completed",
     }
     return said.get(kind or "unknown", said["unknown"])
+
+
+_TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]{0,31}")
+
+
+def _could_not_build(block: dict) -> str:
+    """The build check could not build: when the block says the machine was at fault and names
+    a toolchain, say which. The name is repeated only if it is a short plain token."""
+    words = "this machine could not build it"
+    tool = block.get("toolchain")
+    if block.get("failure_class") == "ENVIRONMENT" and isinstance(tool, str):
+        if _TOKEN.fullmatch(tool):
+            return f"{words}: the {tool} toolchain is missing or the wrong version"
+    return words
+
+
+@dataclass(frozen=True)
+class Empty:
+    """One thing a repository's files hold as empty. `chosen` is true when the operator asked
+    for it (a flag, or no build check), so it is logged but never put on the screen."""
+
+    what: str
+    why: str
+    chosen: bool
+    #: True for a cause the operator cannot act on (no remote, not GitHub): logged with its
+    #: reason, never put on the screen.
+    quiet: bool = False
+
+
+# What each problem note leaves empty. A code not listed here says "some counts".
+_NOTE_WHAT = {
+    "sourcing.blame_failed": "line ages",
+    "sourcing.blame_incomplete": "line ages",
+    "sourcing.lines_incomplete": "line counts",
+    "sourcing.git_failed": "history counts",
+    "sourcing.too_many_commits": "AI commit counts",
+    "authenticity.files_out_of_time": "file counts",
+    "objects.stopped": "stored-object counts",
+    "extended.reader_failed": "extra fields",
+}
+_NOTE_WHAT_PREFIX = {"authenticity": "authenticity ratios"}
+
+_PR_WHY = {
+    "no_remote": "the repository has no remote",
+    "ls_remote_timeout": "the git remote did not answer in time",
+    "ls_remote_failed": "git could not reach the remote",
+    "ls_remote_refused": "the remote refused git's login",
+    "no_pr_refs_published": "the host does not publish pull-request references",
+}
+_OBJECTS_WHY = {
+    "budget": "its time allowance ran out",
+    "shallow": "the history is shallow",
+    "not_a_repo": "git does not see a repository here",
+    "git_failed": "git did not answer",
+    "partial_clone": "the clone is partial",
+}
+_VULN_WHY = {
+    "budget": "its time allowance ran out",
+    "failed": "the audit tool did not give a report",
+    "no_lockfile": "the repository has no lockfile",
+    "not_installed": "the build did not install its packages",
+    "tool_missing": "the audit tool could not be found",
+}
+_PUBLIC_WHY = {
+    "unreachable": "the host could not be reached",
+    "not_github": "the host is not GitHub",
+}
+
+
+def _note_what(code: str) -> str:
+    return _NOTE_WHAT.get(code) or _NOTE_WHAT_PREFIX.get(code.split(".")[0], "some counts")
+
+
+def empties(measurement: dict, found: list[notes.Note], options: dict) -> list[Empty]:
+    """What this repository's files hold as empty, and why, from the notes its readers raised
+    and from the reason fields the measurement itself carries. Only fixed words go in: a
+    reason is looked up, never copied, and the build's reason comes from its yes-or-no and
+    class fields, never from what a command printed."""
+    out: list[Empty] = [
+        Empty(_note_what(n.code), n.sentence.rstrip("."), False)
+        for n in found
+        if n.level == notes.PROBLEM
+    ]
+    shown = {e.what for e in out}
+    building = options.get("build_level", "none") != "none"
+
+    def add(
+        what: str,
+        reason: str | None,
+        said: dict,
+        *,
+        chosen_when: tuple = (),
+        quiet_when: tuple = (),
+    ) -> None:
+        if not reason or what in shown:
+            return
+        chosen = reason == "disabled_by_flag" or reason in chosen_when
+        out.append(
+            Empty(what, "", True)
+            if chosen
+            else Empty(what, said.get(reason, reason), False, reason in quiet_when)
+        )
+        shown.add(what)
+
+    ext = (measurement.get("ext_signals") or {}).get("extended") or {}
+    pulls = (measurement.get("git") or {}).get("pull_requests") or {}
+    add(
+        "pull-request counts",
+        pulls.get("reason"),
+        _PR_WHY,
+        quiet_when=("no_remote", "no_pr_refs_published"),
+    )
+    add("stored-object counts", ext.get("objects_reason"), _OBJECTS_WHY)
+    add(
+        "known-vulnerability counts",
+        ext.get("vuln_audit_reason"),
+        _VULN_WHY,
+        chosen_when=() if building else ("not_installed",),
+    )
+    add(
+        "public-copy check",
+        ext.get("public_probe_reason"),
+        _PUBLIC_WHY,
+        quiet_when=("not_github",),
+    )
+    sourcing = (measurement.get("ext_signals") or {}).get("sourcing") or {}
+    if sourcing.get("loc_age_complete") is False and "line ages" not in shown:
+        out.append(Empty("line ages", "blame did not reach every file", False))
+    if not building:
+        out.append(Empty("build check", "", True))
+    else:
+        block = (measurement.get("ext_signals") or {}).get("build")
+        if block:
+            how, words = build_outcome(block)
+            if how != DONE:
+                out.append(Empty("build check", words, False))
+    return out
 
 
 def build_outcome(block: dict | None) -> tuple[str, str]:
@@ -225,7 +383,7 @@ def build_outcome(block: dict | None) -> tuple[str, str]:
     if built is False:
         return DONE, "the repository did not build"
     if built is None:
-        return INCOMPLETE, "this machine could not build it"
+        return INCOMPLETE, _could_not_build(block)
     ran = block.get("build_and_tests_ran")
     if ran:
         return DONE, "built, tests ran"
@@ -240,6 +398,28 @@ NAMED = 10
 
 def _repositories(count: int) -> str:
     return f"{count} {'repository' if count == 1 else 'repositories'}"
+
+
+def failure_kind(exc: BaseException) -> str | None:
+    """`DISK_FULL` for a full disk, `OUT_OF_MEMORY` for `MemoryError`, else None: the two
+    failures that are the machine's, not this tool's, and have their own words."""
+    if isinstance(exc, MemoryError):
+        return OUT_OF_MEMORY
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return DISK_FULL
+    return None
+
+
+def failure_words(kind: str, resume: str | None = None) -> str:
+    """The one plain sentence, naming the fix, for a failure `failure_kind` named. `resume`
+    is the command that carries on, when the caller has it."""
+    then = f"then run: {resume}" if resume else "then resume."
+    if kind == DISK_FULL:
+        return f"the disk is full. Free some space, {then}"
+    return (
+        "the computer ran out of memory. Close other programs, or use --build discover "
+        f"for this repository on its own, {then}"
+    )
 
 
 def resume_command(out_dir: Path) -> str:
@@ -296,6 +476,11 @@ def _stopped(kind: str, provider: str, model: str | None, detail: str | None) ->
             )
         )
         return [first, f"Upgrade `{provider}` to its latest version if needed. Then carry on with:"]
+    if kind == DISK_FULL:
+        return [
+            "The run stopped: the disk is full.",
+            "Free some space, then carry on with:",
+        ]
     return ["The run was stopped with Ctrl-C.", "To carry on where it stopped:"]
 
 
@@ -303,7 +488,8 @@ def report(done: dict, stream=None) -> tuple[list[str], int]:
     """The end of a run as the person reads it, and the exit code.
 
     0 when every repository is done; 1 when the run went to the end and some repository is
-    not; 2 when it stopped early.
+    not; 2 when it stopped early (to be resumed). A refusal (2) and a crash (3) are the
+    command line's.
     """
     stream = stream or sys.stderr
     dash = _dash(stream)
@@ -370,6 +556,8 @@ class Repo:
     state: str = NOT_STARTED
     kind: str | None = None
     packed: bool = False
+    #: How many times this repository was begun without ending. Zero once it ends.
+    started_count: int = 0
 
 
 @dataclass
@@ -421,6 +609,8 @@ class Progress:
         out_dir = Path(out_dir).expanduser().resolve()
         path = out_dir / PROGRESS_NAME
         start_new = "Start a new run by naming the repositories instead."
+        # When the file cannot be read, the repositories it named are not known either.
+        fresh = "To start fresh, run: hazina-review <the same repositories> --out <a new folder>"
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise NoProgress(f"{path} is not a regular file, so it is not read. {start_new}")
         if not path.is_file():
@@ -440,6 +630,7 @@ class Progress:
                     state=str(item["state"]),
                     kind=item.get("kind"),
                     packed=bool(item.get("packed")),
+                    started_count=int(item.get("started_count", 0)),
                 )
                 for item in document["repos"]
             ]
@@ -447,10 +638,10 @@ class Progress:
         except (OSError, ValueError, KeyError, TypeError):
             raise NoProgress(
                 f"There is nothing to resume in {out_dir}: its progress file could not be "
-                f"read. {start_new}"
+                f"read. {fresh}"
             ) from None
         if options["provider"] not in registry.PROVIDERS or not repos:
-            raise NoProgress(f"The progress file in {out_dir} is not one this tool wrote.")
+            raise NoProgress(f"The progress file in {out_dir} is not one this tool wrote. {fresh}")
         if version != __version__:
             raise NoProgress(
                 f"The run in {out_dir} was started with hazina-review {version}, and this is "
@@ -458,6 +649,142 @@ class Progress:
                 "new run with a new --out."
             )
         return cls(out_dir=out_dir, options=options, repos=repos)
+
+
+# --- the folder lock ---------------------------------------------------------------------------
+
+#: Output folders this process holds the lock of: a run that takes it again, as the command line
+#: and then the run itself both do, is the same run.
+_HELD: set[str] = set()
+#: A lock whose owner cannot be asked is taken over only once this old. A lock that cannot be
+#: read, which only a crash between its creation and its first write leaves, once a minute old.
+STALE_SECONDS = 24 * 60 * 60
+UNREADABLE_STALE_SECONDS = 60
+
+
+def _running(pid: int) -> bool | None:
+    """Whether process `pid` on this machine is running; None where that cannot be asked."""
+    if os.name == "nt":
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists; it is someone else's
+    except OSError:
+        return None
+    return True
+
+
+def _lock_is_stale(path: Path) -> bool:
+    """Whether the lock at `path` was left by a run that is gone."""
+    try:
+        age = time.time() - os.lstat(path).st_mtime
+    except FileNotFoundError:
+        return True  # released since it was seen
+    except OSError:
+        return False
+    try:
+        pid_text, host, *_ = path.read_text(encoding="utf-8").splitlines()
+        pid = int(pid_text)
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return age > UNREADABLE_STALE_SECONDS
+    if host == socket.gethostname():
+        alive = _running(pid)
+        if alive is not None:
+            return not alive
+    return age > STALE_SECONDS
+
+
+def _try_lock(path: Path) -> bool:
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(f"{os.getpid()}\n{socket.gethostname()}\n")
+    return True
+
+
+_BUSY = (
+    "another hazina-review run is using this folder. If you are sure no other run is going, "
+    "delete {lock}."
+)
+
+
+def _home_form(path: Path) -> str:
+    """`path` with the home folder written `~`."""
+    text = str(path)
+    home = str(Path.home())
+    return "~" + text[len(home) :] if len(home) > 1 and text.startswith(home) else text
+
+
+_UNWRITABLE = "the output folder cannot be written here. Choose another directory with --out."
+
+
+@contextmanager
+def lock(out_dir: Path):
+    """Hold `out_dir` for one run. A second run in the folder is refused, naming why. A lock
+    whose run is gone (killed, crashed, the computer switched off) is taken over and logged, so
+    it never stops a resume. Released on the way out, whatever ends the run."""
+    from hazina_review.run import Refused  # run imports this module
+
+    out_dir = Path(out_dir).expanduser().resolve()
+    key = str(out_dir)
+    if key in _HELD:
+        yield
+        return
+    # The folders this makes, outermost first, so that a run that wrote nothing leaves none.
+    made: list[Path] = []
+    ancestor = out_dir
+    while not ancestor.exists() and ancestor != ancestor.parent:
+        made.insert(0, ancestor)
+        ancestor = ancestor.parent
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except (FileExistsError, NotADirectoryError):
+        raise Refused(f"{out_dir} is not a folder. Choose another directory with --out.") from None
+    except PermissionError:
+        raise Refused(_UNWRITABLE) from None
+    path = out_dir / LOCK_NAME
+    check_run_file(path)
+    took_over = False
+    for _ in range(3):
+        try:
+            made_lock = _try_lock(path)
+        except PermissionError:
+            raise Refused(_UNWRITABLE) from None
+        if made_lock:
+            break
+        check_run_file(path)
+        if not _lock_is_stale(path):
+            raise Refused(_BUSY.format(lock=_home_form(path)))
+        path.unlink(missing_ok=True)
+        took_over = True
+    else:
+        raise Refused(_BUSY.format(lock=_home_form(path)))
+    _HELD.add(key)
+    try:
+        if took_over:
+            try:
+                Log(out_dir).write("took over a lock left by a run that stopped")
+            except (OSError, ValueError):
+                pass  # the note is not worth stopping the run for
+        yield
+    except BaseException:
+        made = []  # a crash's record goes in this folder, so it stays
+        raise
+    finally:
+        _HELD.discard(key)
+        path.unlink(missing_ok=True)
+        for folder in reversed(made):
+            try:
+                folder.rmdir()  # only when empty: a run that wrote nothing leaves nothing
+            except OSError:
+                break
 
 
 # --- the support log ---------------------------------------------------------------------------
@@ -495,6 +822,58 @@ def scrub(text: str) -> str:
         text = text.replace(home, "~")
     text = _EMAIL.sub("[email address removed]", text)
     return _TOKENS.sub("[removed]", text)
+
+
+#: Any path left in a crash message: a quoted string holding a slash, or a word holding a slash,
+#: a backslash or a `~` that starts a home path (which covers a drive letter and a relative
+#: path). An unquoted path may hold spaces and we cannot tell where it ends, so it takes
+#: everything to the next quote or the end of the message (an apostrophe inside a word does not
+#: end it). Bare names with no slash stay.
+_PATHS = re.compile(
+    r"""(['"])(?:(?!\1).)*[/\\](?:(?!\1).)*\1"""
+    r"""|(?<![^\s'"])[^\s'"]*(?:[/\\]|~(?=[\w.-]*[/\\]))(?:[^'"]|(?<=\w)'(?=\w))*"""
+)
+
+#: The longest a crash's message is kept: enough to name the cause, too short to carry much.
+CRASH_MESSAGE_LIMIT = 200
+
+
+def crash_record(exc: BaseException, repo: Path | list[Path] | None) -> list[str]:
+    """What the log keeps of a crash in our own code: the exception's type, each frame of ours
+    (module, function, line; innermost last; never a file path), and the message with every
+    secret taken out, the repository's path and anything below it written `<repo>`, and
+    the whole cut short."""
+    lines = [f"error: {type(exc).__name__}"]
+    tb = exc.__traceback__
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__") or ""
+        if module.split(".")[0] in ("hazina_review", "hazina_scan"):
+            lines.append(f"where: {module}.{tb.tb_frame.f_code.co_name}:{tb.tb_lineno}")
+        tb = tb.tb_next
+    if isinstance(exc, OSError) and exc.errno is not None:
+        # Its file names are the client's: only the number and the system's words are kept.
+        message = f"[Errno {exc.errno}] {exc.strerror}"
+    else:
+        message = str(exc)
+    # Cut first: the steps below must not run long on a huge message. The paths swallow to the
+    # end, so what is cut off never carries one past the final limit. When the cut falls inside
+    # a word, that word goes too: a piece of a secret is no longer recognised as one.
+    if len(message) > CRASH_MESSAGE_LIMIT * 5:
+        kept = message[: CRASH_MESSAGE_LIMIT * 5].rsplit(None, 1)
+        message = kept[0] if len(kept) == 2 else ""
+    message = " ".join(message.split())
+    if repo is not None:
+        # Before the scrub, which would turn a path under the home folder into `~/...`. The
+        # path and what follows it up to a quote or the end: a file's name is the client's, and a
+        # name with spaces has no end we can find.
+        repos = repo if isinstance(repo, (list, tuple, set)) else [repo]
+        forms = {f for r in repos for f in (str(r), str(Path(r).resolve()))}
+        for form in sorted(forms, key=len, reverse=True):
+            message = re.sub(re.escape(form) + r"[^'\"]*", "<repo>", message)
+    # The scrub first, so a secret holding a slash is removed whole, not cut at the slash.
+    message = _PATHS.sub("<path>", scrub(message))
+    lines.append(f"message: {message[:CRASH_MESSAGE_LIMIT]}")
+    return lines
 
 
 #: The variables a provider command may need to find its sign-in or its settings. The log says

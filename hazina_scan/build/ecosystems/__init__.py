@@ -57,6 +57,7 @@ def plan_for(
     timeout: int,
     restore: list[tuple[Path, int]],
     runtime_plan: runtime.Plan,
+    read_only: bool = False,
 ) -> dict:
     """The full plan for one project: which module built it, under which environment.
 
@@ -66,10 +67,18 @@ def plan_for(
     sees `JAVA_HOME` set before it even looks for `mvn`. The chosen planner and the resulting
     environment are recorded on the returned plan under `"runtime"` and `"env"` so a caller
     downstream never has to re-derive either.
+
+    `read_only` is for a caller that only wants to know which commands the plan would run, as
+    the startup check does: nothing is created or changed. A Python plan then skips making its
+    virtualenv and names the interpreter it would have made it with, and a Maven or Gradle plan
+    leaves a wrapper script's permission bit alone. Every other planner only reads already.
     """
     env = runtime.apply_overlay(env, runtime_plan.overlay)
     planner = PLANNERS.get(project.ecosystem)
-    if planner is None:
+    if read_only and project.ecosystem == "python":
+        interpreter = python.interpreter_for(runtime_plan.interpreter.get("python"))
+        plan = {"toolchain": "python", "tool": interpreter, "locked": [interpreter]}
+    elif planner is None:
         plan = {
             "toolchain": project.ecosystem,
             "tool": None,
@@ -85,7 +94,7 @@ def plan_for(
             base_python=runtime_plan.interpreter.get("python"),
         )
     else:
-        plan = planner(project, scratch, env, timeout, restore)
+        plan = planner(project, scratch, env, timeout, None if read_only else restore)
     plan["runtime"] = runtime_plan
     plan["env"] = env
     return plan

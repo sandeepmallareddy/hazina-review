@@ -34,6 +34,19 @@ LANGUAGE_BY_EXT: dict[str, str] = {
     ".mjs": "JavaScript",
     ".cjs": "JavaScript",
     ".py": "Python",
+    ".cbl": "COBOL",
+    ".cob": "COBOL",
+    ".cpy": "COBOL",
+    ".pli": "PL/I",
+    ".pl1": "PL/I",
+    ".jcl": "JCL",
+    ".rpg": "RPG",
+    ".rpgle": "RPG",
+    ".sqlrpgle": "RPG",
+    ".clp": "CL",
+    ".clle": "CL",
+    ".asm": "Assembler",
+    ".mac": "Assembler",
     ".go": "Go",
     ".rs": "Rust",
     ".java": "Java",
@@ -56,6 +69,23 @@ LANGUAGE_BY_EXT: dict[str, str] = {
     ".scala": "Scala",
     ".clj": "Clojure",
     ".hs": "Haskell",
+    ".f": "Fortran",
+    ".for": "Fortran",
+    ".f77": "Fortran",
+    ".f90": "Fortran",
+    ".f95": "Fortran",
+    ".f03": "Fortran",
+    ".f08": "Fortran",
+    ".ml": "OCaml",
+    ".mli": "OCaml",
+    ".lisp": "Common Lisp",
+    ".lsp": "Common Lisp",
+    ".lean": "Lean",
+    ".vb": "Visual Basic",
+    ".bas": "Visual Basic",
+    ".cls": "Visual Basic",
+    ".frm": "Visual Basic",
+    ".zig": "Zig",
     ".sh": "Shell",
     ".bash": "Shell",
     ".zsh": "Shell",
@@ -118,8 +148,42 @@ CODE_EXTENSIONS: frozenset[str] = frozenset(
         ".sql",
         ".vue",
         ".svelte",
+        ".cbl",
+        ".cob",
+        ".cpy",
+        ".pli",
+        ".pl1",
+        ".jcl",
+        ".rpg",
+        ".rpgle",
+        ".sqlrpgle",
+        ".clp",
+        ".clle",
+        ".asm",
+        ".mac",
+        ".f",
+        ".for",
+        ".f77",
+        ".f90",
+        ".f95",
+        ".f03",
+        ".f08",
+        ".ml",
+        ".mli",
+        ".lisp",
+        ".lsp",
+        ".lean",
+        ".vb",
+        ".bas",
+        ".cls",
+        ".frm",
+        ".zig",
     }
 )
+
+#: LaTeX classes share `.cls` and MySQL table definitions share `.frm`. A Visual Basic 6
+#: class or form opens with a `VERSION` line, so only a file that does counts as code.
+VB6_HEADER_EXTENSIONS: frozenset[str] = frozenset({".cls", ".frm"})
 
 #: Infrastructure-as-code kinds. Kept apart from the language vocabulary as its own closed
 #: set because infrastructure is counted separately from source and must never double-count
@@ -407,6 +471,49 @@ DEP_FRAMEWORKS: frozenset[str] = (
 )
 
 FRAMEWORKS: frozenset[str] = frozenset(name for _, name in FRAMEWORK_MARKERS) | DEP_FRAMEWORKS
+
+#: Frameworks that mean a user-facing layer exists. Spelled the way the tree detector spells
+#: them, with the plain names alongside the ones it can emit under a longer label.
+CLIENT_FRAMEWORKS: tuple[str, ...] = (
+    "React",
+    "Vue",
+    "Vue CLI",
+    "Nuxt",
+    "Angular",
+    "Svelte",
+    "SvelteKit",
+    "Next.js",
+    "Remix",
+    "Gatsby",
+    "Flutter",
+    "Flutter/Dart",
+    "React Native",
+    "SwiftUI/iOS",
+    "Android",
+)
+
+#: Frameworks that mean a server-side layer exists, spelled as the detector spells them.
+SERVER_FRAMEWORKS: tuple[str, ...] = (
+    "Express",
+    "NestJS",
+    "Fastify",
+    "Hono",
+    "Koa",
+    "Elysia",
+    "Django",
+    "Flask",
+    "FastAPI",
+    "WSGI (Flask/Django)",
+    "ASGI (FastAPI/Django Channels)",
+    "Rails",
+    "Laravel",
+    "Spring",
+    "ASP.NET",
+    "Gin",
+    "Echo",
+    "Fiber",
+    "Phoenix",
+)
 
 #: The meta-frameworks that already imply React. When one of them is present, a `react`
 #: dependency is the meta-framework's own and is not reported a second time under its own
@@ -2311,8 +2418,8 @@ STRUCTURE_EXT_LANG: dict[str, str] = {
     ".gemspec": "ruby",
     ".php": "php",
     ".phtml": "php",
-    ".cs": "c_sharp",
-    ".csx": "c_sharp",
+    ".cs": "csharp",
+    ".csx": "csharp",
     ".rs": "rust",
     ".swift": "swift",
     ".c": "c",
@@ -3055,3 +3162,18 @@ STRUCTURE_ERROR_TYPES: re.Pattern[bytes] = re.compile(
     # C's errno protocol
     rb"\b(errno|perror|strerror)\b"
 )
+
+
+#: The extensions of files the authenticity and sourcing readers treat as source. Wider than
+#: `IDENTITY_SOURCE_SUFFIXES`: a copyright header is one signal among several, but this list
+#: decides whether a repository has any readable source at all.
+SOURCE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".kt", ".kts", ".scala",
+        ".rb", ".php", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".cs", ".swift",
+        ".m", ".mm", ".sh", ".bash", ".zsh", ".ps1", ".psm1", ".sql", ".tf", ".vue",
+        ".svelte", ".astro", ".ex", ".exs", ".erl", ".clj", ".cljs", ".groovy", ".pl", ".pm",
+        ".dart", ".lua", ".hs", ".jl", ".r", ".ml", ".mli", ".fs", ".fsx", ".nim", ".zig",
+        ".cr", ".elm", ".sol", ".vb", ".f90", ".cjs", ".mjs", ".rake",
+    }
+)  # fmt: skip

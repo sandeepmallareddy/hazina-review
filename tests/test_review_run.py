@@ -5,7 +5,9 @@ it, and the two checks that come before anything else are replaced wherever a te
 get past them.
 """
 
+import csv
 import json
+import re
 import zipfile
 
 import pytest
@@ -332,6 +334,31 @@ def test_the_operator_is_told_what_was_written_and_nothing_else(ready, tmp_path,
     assert f"Zip to send: {out.parent / run.ZIP_NAME}" in said
     assert "wrote " not in said and f"{py_repo.name}: measured" not in said
     assert ".local." not in said and "index" not in said and "repo-" not in said
+
+
+def test_the_closing_lines_name_the_repository(ready, tmp_path, py_repo, capsys):
+    assert cli.main([str(py_repo), "--out", str(tmp_path / "o")]) == 0
+    said = capsys.readouterr().out
+    assert "Repository: acme/demo" in said
+    assert "repo-" not in said
+
+
+def test_the_row_in_a_run_names_the_repository_and_keeps_the_handle(ready, tmp_path, py_repo):
+    out = tmp_path / "o"
+    result = _review(py_repo, out)
+    folder = out / py_repo.name
+    row = json.loads((folder / "codebase_repos.json").read_text(encoding="utf-8"))
+    assert row["real_repo_name"] == "acme/demo"
+    assert re.fullmatch(r"repo-[0-9a-f]{12}", row["fake_repo_name"])
+    mining_doc = json.loads((folder / "codebase_repo_mining.json").read_text(encoding="utf-8"))
+    assert mining_doc["repo_id"] == row["fake_repo_name"]
+    with (folder / "codebase_repos.csv").open(newline="", encoding="utf-8") as f:
+        assert list(csv.DictReader(f))[0]["real_repo_name"] == "acme/demo"
+    measurement = json.loads((folder / "measurement.json").read_text(encoding="utf-8"))
+    assert measurement["real_repo_name"] == "acme/demo"
+    files = {name: (folder / name).read_bytes() for name in record.FILES}
+    assert record.verify(files, [record.production_key()])
+    assert result["real_repo_name"] == "acme/demo"
 
 
 # --- several repositories ---------------------------------------------------------------------
@@ -817,7 +844,7 @@ def test_an_earlier_runs_local_files_are_removed_and_nothing_else_is_touched(
     assert f"removed old INDEX.local.txt from {out} " in err
     assert f"removed old DETAIL.local.md from {mine} (raw findings from an earlier run)" in err
     assert f"removed old DETAIL.local.md from {other} (raw findings from an earlier run)" in err
-    assert err.count("removed old") == 3 and "left " not in err
+    assert err.count("removed old") == 3 and " in place: it does not look like" not in err
     assert sorted(p.name for p in mine.iterdir()) == sorted(
         [*FOUR, "INDEX.local.txt", *(["detail.local.md"] if _case_sensitive(tmp_path) else [])]
     )

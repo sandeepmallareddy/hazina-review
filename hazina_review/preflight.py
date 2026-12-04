@@ -19,19 +19,28 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
+from urllib.parse import urlsplit
 
 from hazina_review import support
 from hazina_review.lanes.census import classify, envelope_error
 from hazina_review.providers import ask as ask_mod
 from hazina_review.providers import registry
 from hazina_scan import cli as scan
-from hazina_scan import env
+from hazina_scan import env, fileguard, objects
+from hazina_scan import git as scan_git
+from hazina_scan.build import audit as build_audit
+from hazina_scan.build import discover as build_discover
+from hazina_scan.build import ecosystems as build_ecosystems
+from hazina_scan.build import probe as build_probe
+from hazina_scan.build import runtime as build_runtime
 
 OK = "ok"
 FAILED = "failed"
@@ -50,6 +59,10 @@ REPO = "Repository"
 OUTPUT = "Output directory"
 MODEL = "Model"
 BUILD = "Build check"
+DISK = "Disk space"
+MEMORY = "Memory"
+NETWORK = "Network"
+TOOLS = "Build tools"
 
 #: Said before every run that builds: the check changes the checkout it runs in.
 BUILD_WARNING = (
@@ -75,10 +88,27 @@ class Result:
     state: str
     says: str
     fix: str | None = None
+    #: Written to the support log with the rest, but not shown on the screen.
+    log_only: bool = False
 
 
 def _skipped(name: str, why: str) -> Result:
     return Result(name, SKIPPED, why)
+
+
+def _unchecked(exc: BaseException) -> str:
+    """Why a warning-only check was not made: the exception's type, never its words."""
+    return f"Skipped: could not be checked ({type(exc).__name__})."
+
+
+def _guarded(name: str, check, *args) -> list[Result]:
+    """The results of a warning-only `check`, or one SKIPPED line if it raises. A check that
+    only warns must never be the thing that stops a run."""
+    try:
+        found = check(*args)
+    except Exception as exc:  # noqa: BLE001 -- see above
+        return [_skipped(name, _unchecked(exc))]
+    return found if isinstance(found, list) else [found] if found is not None else []
 
 
 # --- 1 to 4: the provider command -------------------------------------------------------------
@@ -107,7 +137,7 @@ def check_flags(provider: str, executable: str) -> Result:
             FLAGS,
             FAILED,
             f"The installed `{provider}` does not offer {', '.join(absent)}.",
-            f"Upgrade `{provider}` to its latest version.",
+            f"Upgrade `{provider}` to its latest version{registry.floor_hint(provider)}.",
         )
     return Result(FLAGS, OK, "The installed version offers every flag this tool needs.")
 
@@ -244,6 +274,13 @@ def provider_checks(provider: str) -> list[Result]:
 
 # --- 5 and 6: git, the repositories and the output directory ----------------------------------
 
+#: The oldest git this tool runs on. The newest feature any git call here needs sets it:
+#: the trailers `separator=` option in `%(trailers:key=...,valueonly,separator=...)`, used by the
+#: sourcing log: it is in git's pretty-formats documentation at v2.22.0 and not at v2.21.0.
+#: Older ones asked for: `%cs` (2.21), `cat-file --batch-all-objects --unordered` (2.19),
+#: `rev-parse --is-shallow-repository` (2.15), `log --date=format:` (2.6).
+GIT_MINIMUM = (2, 22)
+
 
 def check_git() -> Result:
     fix = "Install git and make sure it is on your PATH."
@@ -257,6 +294,7 @@ def check_git() -> Result:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
             timeout=20,
             shell=False,
@@ -265,7 +303,18 @@ def check_git() -> Result:
         return Result(GIT, FAILED, "git is there but would not start.", fix)
     if asked.returncode != 0:
         return Result(GIT, FAILED, "git is there but would not start.", fix)
-    return Result(GIT, OK, (asked.stdout or "git").strip().splitlines()[0] + ".")
+    said = (asked.stdout or "git").strip().splitlines()[0]
+    found_version = re.search(r"(\d+)\.(\d+)", said)
+    # A version that cannot be read is not a reason to refuse a git that may work.
+    if found_version and tuple(map(int, found_version.groups())) < GIT_MINIMUM:
+        wanted = ".".join(map(str, GIT_MINIMUM))
+        return Result(
+            GIT,
+            FAILED,
+            f"{said} is older than {wanted}, the oldest this tool can use.",
+            f"Update git to {wanted} or newer.",
+        )
+    return Result(GIT, OK, said + ".")
 
 
 def check_repo(raw: Path) -> Result:
@@ -343,6 +392,270 @@ def _nearest_existing(path: Path) -> Path:
     while not path.exists() and path != path.parent:
         path = path.parent
     return path
+
+
+# --- the machine and the shape of each repository: warnings, but for very low disk ------------
+
+LOW_OUTPUT_DISK = 2 * 1024**3
+VERY_LOW_OUTPUT_DISK = 200 * 1024**2
+LOW_TEMP_DISK = 5 * 1024**3
+LOW_MEMORY = 2 * 1024**3
+#: Where Linux says how much memory a program can still get, caches that can be dropped included.
+_MEMINFO = Path("/proc/meminfo")
+#: Seconds a connection may take, and how long to wait for the thread making it.
+CONNECT_SECONDS = 3
+_CONNECT_WAIT = CONNECT_SECONDS + 1
+
+
+def _gb(size: int) -> str:
+    return f"{size / 1024**3:.1f} GB"
+
+
+def _free(path: Path) -> int | None:
+    try:
+        return shutil.disk_usage(_nearest_existing(Path(os.path.abspath(path)))).free
+    except (OSError, ValueError):
+        return None
+
+
+def check_disk(out: Path, build_level: str) -> list[Result]:
+    """Free space where the four files are written, and, for a full build, where the build
+    check installs. Only the output folder, and only when almost none is left, refuses."""
+    results = []
+    free = _free(Path(out).expanduser())
+    if free is None:
+        results.append(_skipped(f"{DISK} (output)", "Skipped: the free space could not be read."))
+    elif free < VERY_LOW_OUTPUT_DISK:
+        results.append(
+            Result(
+                f"{DISK} (output)",
+                FAILED,
+                f"only {_gb(free)} is free where the results are written.",
+                "Free some space, or choose another folder with --out.",
+            )
+        )
+    elif free < LOW_OUTPUT_DISK:
+        results.append(
+            Result(
+                f"{DISK} (output)",
+                WARNING,
+                f"{_gb(free)} is free where the results are written, which is little.",
+                "Free some space if the run stops with a write error.",
+            )
+        )
+    else:
+        results.append(Result(f"{DISK} (output)", OK, f"{_gb(free)} is free."))
+    if build_level == "full":
+        free = _free(Path(tempfile.gettempdir()))
+        if free is None:
+            results.append(_skipped(f"{DISK} (temp)", "Skipped: the free space could not be read."))
+        elif free < LOW_TEMP_DISK:
+            results.append(
+                Result(
+                    f"{DISK} (temp)",
+                    WARNING,
+                    f"{_gb(free)} is free in the temporary folder, and the build check "
+                    "installs dependencies there.",
+                    "Free some space, or pass --build discover or --no-build.",
+                )
+            )
+        else:
+            results.append(Result(f"{DISK} (temp)", OK, f"{_gb(free)} is free."))
+    return results
+
+
+def _available_memory() -> int | None:
+    """Bytes a program can still get, or None where this machine does not say."""
+    try:
+        for line in _MEMINFO.read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def check_memory() -> Result:
+    available = _available_memory()
+    if available is None:
+        return _skipped(MEMORY, "Skipped: this machine does not say how much is free.")
+    if available < LOW_MEMORY:
+        return Result(
+            MEMORY,
+            WARNING,
+            f"{_gb(available)} of memory is free, which is little for a build.",
+            "Close other programs, or pass --no-build.",
+        )
+    return Result(MEMORY, OK, f"{_gb(available)} is free.")
+
+
+#: Hosts whose name is not a secret, so a line may say them. Any other is "a private host".
+_PUBLIC_HOSTS = ("github.com", "api.github.com", "gitlab.com", "bitbucket.org")
+_DEFAULT_PORTS = {"https": 443, "http": 80, "ssh": 22, "git": 9418}
+
+
+def _endpoint(url: str) -> tuple[str, int] | None:
+    """The host and port a remote address connects to, or None for a local path or anything
+    this cannot read. The address is plain text from the repository's configuration."""
+    url = url.strip()
+    if not url or url.startswith("-") or os.path.isabs(url):
+        return None
+    if "://" in url:
+        try:
+            parts = urlsplit(url)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            return None
+        default = _DEFAULT_PORTS.get(parts.scheme)
+        if not host or (port is None and default is None):
+            return None
+        return host, port or default
+    if scan_git._SCP_LIKE.match(url):  # user@host:path
+        host = url.split(":", 1)[0].rsplit("@", 1)[-1]
+        if len(host) > 1 and "\\" not in url.split(":", 1)[1][:1]:
+            return host, 22
+    return None
+
+
+def _reachable(host: str, port: int) -> bool:
+    """Whether a connection opens within the limit. It runs in a thread that is left behind
+    if the name lookup, which the socket's own timeout does not cover, never answers."""
+    answer: list[bool] = []
+
+    def attempt() -> None:
+        try:
+            socket.create_connection((host, port), timeout=CONNECT_SECONDS).close()
+            answer.append(True)
+        except OSError:
+            answer.append(False)
+
+    thread = threading.Thread(target=attempt, daemon=True)
+    thread.start()
+    thread.join(_CONNECT_WAIT)
+    return bool(answer and answer[0])
+
+
+def check_network(repos: list[Path], remote_probe: bool) -> list[Result]:
+    """Whether each repository's `origin` host answers, once per host and port, and the
+    GitHub API when an origin is on GitHub. Nothing is opened with `remote_probe` off."""
+    if not remote_probe:
+        return []
+    wanted: list[tuple[str, int]] = []
+    for repo in repos:
+        url = env.run_git(Path(repo), "config", "--get", "remote.origin.url").strip()
+        found = _endpoint(url)
+        for endpoint in [found] + (
+            [("api.github.com", 443)] if found and found[0] == "github.com" else []
+        ):
+            if endpoint and endpoint not in wanted:
+                wanted.append(endpoint)
+    results = []
+    private = 0
+    for host, port in wanted:
+        if host in _PUBLIC_HOSTS:
+            label = f"{host}:{port}"
+        else:
+            private += 1
+            label = f"private host {private}"
+        name = f"{NETWORK} {label}"
+        if _reachable(host, port):
+            results.append(Result(name, OK, "answered."))
+        else:
+            results.append(
+                Result(
+                    name,
+                    WARNING,
+                    f"did not answer within {CONNECT_SECONDS} seconds: the PR count and public "
+                    "check will be empty; pass --no-remote-probe to skip them.",
+                    "Check the connection.",
+                )
+            )
+    return results
+
+
+def _tree_entries(repo: Path, *args: str) -> list[tuple[str, str]]:
+    """(the part of each `ls-tree -z` line before the tab, the path) for HEAD."""
+    entries = []
+    for record in env.run_git(repo, "ls-tree", "-r", "-z", *args, "HEAD").split("\0"):
+        head, tab, path = record.partition("\t")
+        if tab:
+            entries.append((head, path))
+    return entries
+
+
+_LFS_SIGNATURE = b"version https://git-lfs.github.com/spec/v1"
+#: A pointer is about 130 bytes; only small files are opened, and only so many.
+_LFS_MAX_SIZE = 300
+_LFS_MAX_TRIED = 500
+
+
+def _lfs_pointers_left(repo: Path) -> bool:
+    """Whether a file in the checkout is still a Git LFS pointer. Only reads files on disk,
+    and only in a repository whose attributes use LFS."""
+    if "filter=lfs" not in env.run_git(repo, "show", "HEAD:.gitattributes"):
+        return False
+    tried = 0
+    for head, path in _tree_entries(repo, "-l"):
+        mode, _, _, size = head.split()[:4]
+        if mode == "160000" or not size.isdigit() or int(size) > _LFS_MAX_SIZE:
+            continue
+        tried += 1
+        if tried > _LFS_MAX_TRIED:
+            break
+        target = repo / path
+        try:
+            if not stat.S_ISREG(target.lstat().st_mode):
+                continue
+            with open(target, "rb") as handle:
+                if handle.read(len(_LFS_SIGNATURE)) == _LFS_SIGNATURE:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _submodules_missing(repo: Path) -> bool:
+    if not env.run_git(repo, "show", "HEAD:.gitmodules").strip():
+        return False
+    for head, path in _tree_entries(repo):
+        if head.startswith("160000") and not (repo / path / ".git").exists():
+            return True
+    return False
+
+
+def check_repo_shape(repo: Path) -> Result | None:
+    """A warning when a clone is cut short, so some counts will be empty or low, or None.
+    Each problem names its fix. Reads git's answers and, for LFS, small files on disk."""
+    path = Path(repo).expanduser().resolve()
+    problems: list[tuple[str, str]] = []
+    if env.run_git(path, "rev-parse", "--is-shallow-repository").strip() == "true":
+        problems.append(("shallow, so only part of the history is there", "git fetch --unshallow"))
+    if objects._is_partial_clone(path):
+        problems.append(
+            (
+                "a partial clone, so some file contents are not downloaded",
+                "clone it again without --filter",
+            )
+        )
+    if _lfs_pointers_left(path):
+        problems.append(("holding Git LFS pointers in place of large files", "git lfs pull"))
+    if _submodules_missing(path):
+        problems.append(
+            ("missing submodules that are not checked out", "git submodule update --init")
+        )
+    if not problems:
+        return None
+    return Result(
+        f"{REPO} {path.name}",
+        WARNING,
+        "these counts will be empty or low: the clone is "
+        + "; and ".join(what for what, _ in problems)
+        + ".",
+        "To fix it, run in the repository: " + ", then ".join(how for _, how in problems) + ".",
+    )
 
 
 def check_output(out: Path, repos: list[Path]) -> Result:
@@ -475,6 +788,137 @@ def check_model(provider: str, model: str | None, *, seconds: int = MODEL_SECOND
     )
 
 
+# --- the tools each repository needs ------------------------------------------------------------
+
+#: How far down a repository, and how many folders, the search for a project kind the build
+#: check does not build will go.
+_KIND_DEPTH = 6
+_KIND_FOLDERS = 5000
+_EMPTY = "its build results will be empty"
+_AFTER_EMPTY = "Its build results will be empty unless you install it."
+_PIP_AUDIT = "Python vulnerability counts will be empty: pipx install pip-audit to include them."
+
+
+def _unbuilt_kinds(repo: Path) -> list[str]:
+    """The project kinds `repo` holds that the build check has no planner for. Discovery does
+    not report them, so a `pubspec.yaml` is looked for on its own, shallowly."""
+    kinds: list[str] = []
+    root = Path(repo)
+    visited = 0
+    for here, dirs, files in fileguard.walk(root):
+        visited += 1
+        depth = len(Path(here).relative_to(root).parts)
+        dirs[:] = [d for d in dirs if d not in build_discover._IGNORE_DIRS and depth < _KIND_DEPTH]
+        if "pubspec.yaml" in files:
+            text = fileguard.read_text(Path(here) / "pubspec.yaml", root, 20000)
+            kind = "Flutter" if "flutter" in text.lower() else "Dart"
+            if kind not in kinds:
+                kinds.append(kind)
+        if visited >= _KIND_FOLDERS:
+            break
+    return kinds
+
+
+def _needs(lane: str, requested: str, found: str | None) -> str:
+    said = f"{lane} {requested}".rstrip() if requested else lane
+    return f"needs {said}, " + (f"found {found}" if found else "not found")
+
+
+def check_tools(repos: list[Path], build_level: str, remote_probe: bool) -> list[Result]:
+    """For each repository, whether this machine has what the build check will ask of it.
+
+    The build check's own questions, read-only: the projects it would find, the first command
+    of each one's plan, and the runtime inside the version window the project declares, all
+    under the environment the build check itself runs in. Nothing is built, installed, fetched
+    or written. Each runtime lane is searched once and the answer reused for every repository.
+    A warning only; the run goes ahead.
+    """
+    if build_level == "none":
+        return []
+    results: list[Result] = []
+    python_found = False
+    cache: dict = {}
+    venv_asked: dict[str, bool | None] = {}
+    with env.scratch_home() as scratch:
+        child = build_probe._scratch_env(scratch)
+        for repo in repos:
+            folder = Path(repo).name
+            said: set[str] = set()
+
+            def warn(text: str, folder: str = folder, said: set[str] = said) -> None:
+                if text not in said:
+                    said.add(text)
+                    results.append(Result(TOOLS, WARNING, f"{folder}: {text}"))
+
+            try:
+                try:
+                    projects, _ = build_discover.discover_projects(Path(repo))
+                except OSError:
+                    results.append(_skipped(TOOLS, f"{folder}: could not be read, so not checked."))
+                    continue
+                for kind in _unbuilt_kinds(repo):
+                    warn(f"the build check does not build {kind} projects; {_EMPTY}.")
+                if any(p.ecosystem == "python" for p in projects) and (
+                    build_audit.pinned_requirements(Path(repo)) is None
+                ):
+                    results.append(
+                        Result(
+                            TOOLS,
+                            OK,
+                            f"{folder}: no fully pinned requirements file at the top, so Python "
+                            "vulnerability counts will be empty.",
+                            log_only=True,
+                        )
+                    )
+                for project in projects:
+                    if project.ecosystem == "python":
+                        python_found = True
+                    if project.ecosystem not in build_ecosystems.PLANNERS:
+                        warn(
+                            f"the build check does not build {project.ecosystem} projects; "
+                            f"{_EMPTY}."
+                        )
+                        continue
+                    lane = build_ecosystems.ECOSYSTEM_LANE.get(project.ecosystem)
+                    rt = (
+                        build_runtime.resolve(project.root, child, lanes=(lane,), cache=cache)
+                        if lane
+                        else build_runtime.Plan()
+                    )
+                    gone = False
+                    for record in rt.records:
+                        if record["satisfied"] is False:
+                            gone = gone or record["used"] is None
+                            warn(
+                                f"{_needs(record['lane'], record['requested'], record['used'])}. "
+                                f"{_AFTER_EMPTY}"
+                            )
+                    plan = build_ecosystems.plan_for(
+                        project, scratch, child, 0, [], rt, read_only=True
+                    )
+                    first = (plan.get("locked") or [None])[0]
+                    if project.ecosystem == "python" and first and not gone:
+                        # The build makes a venv with this same interpreter; ask once per one.
+                        if first not in venv_asked:
+                            venv_asked[first] = build_ecosystems.python.can_make_venv(
+                                first, scratch, plan["env"]
+                            )
+                        if venv_asked[first] is False:
+                            warn(
+                                "needs Python's venv module (on Debian or Ubuntu: install "
+                                "python3-venv, or python3.X-venv for your Python version). "
+                                f"{_AFTER_EMPTY}"
+                            )
+                    if first and not gone:
+                        if not build_runtime.which(first, plan["env"]) and not Path(first).exists():
+                            warn(f"{_needs(Path(first).name, '', None)}. {_AFTER_EMPTY}")
+            except Exception as exc:  # noqa: BLE001 -- a warning must not stop a run
+                results.append(_skipped(TOOLS, f"{folder}: {_unchecked(exc)}"))
+    if python_found and remote_probe and build_audit.find_pip_audit(child) is None:
+        results.append(Result(TOOLS, WARNING, _PIP_AUDIT))
+    return results
+
+
 # --- the whole list ---------------------------------------------------------------------------
 
 
@@ -486,6 +930,7 @@ def run_checks(
     *,
     model_check: bool = True,
     build_level: str = "none",
+    remote_probe: bool = True,
 ) -> list[Result]:
     """Every check, in order. The paid one is started only when everything before it passed.
 
@@ -505,10 +950,15 @@ def run_checks(
         results.append(found)
         if found.state != FAILED:
             good.append(Path(repo))
+            results.extend(_guarded(f"{REPO} {Path(repo).name}", check_repo_shape, repo))
             dirty = check_uncommitted(repo) if building else None
             if dirty is not None:
                 results.append(dirty)
     results.append(check_output(out, good))
+    results.extend(_guarded(DISK, check_disk, out, build_level))
+    results.extend(_guarded(MEMORY, check_memory))
+    results.extend(_guarded(NETWORK, check_network, good, remote_probe))
+    results.extend(_guarded(TOOLS, check_tools, good, build_level, remote_probe))
     if building:
         results.append(Result(BUILD, WARNING, BUILD_WARNING, "Pass --no-build to leave it out."))
     if not model_check:
@@ -594,6 +1044,8 @@ def say(results: list[Result], stream: TextIO, *, repos: int = 0, log=None) -> N
     about_repos = [result for result in results if result.name.startswith(f"{REPO} ")]
     folded = False
     for result in results:
+        if result.log_only:
+            continue
         if repos <= REPO_LINES or not result.name.startswith(f"{REPO} "):
             _line(result, marks, stream)
         elif not folded:

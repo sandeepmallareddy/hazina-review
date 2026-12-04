@@ -23,6 +23,43 @@ TOOLS = "Read Grep Glob"
 ANSWER_KEYS = {PROVIDERS[0]: "result"}
 
 
+def _grant_names(grant: str) -> list[str]:
+    """The tool names in a grant: entries split on spaces and commas outside brackets, each cut
+    at its scope, each name once."""
+    entries: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in grant:
+        if char == "(":
+            depth += 1
+        elif char == ")" and depth:
+            depth -= 1
+        if depth == 0 and (char.isspace() or char == ","):
+            if current:
+                entries.append("".join(current))
+                current = []
+            continue
+        current.append(char)
+    if current:
+        entries.append("".join(current))
+    names: list[str] = []
+    for entry in entries:
+        name = entry.split("(", 1)[0].strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def tool_surface_flags(provider: str, grant: str) -> list[str]:
+    """What offers the model the granted tools and no others. `--allowedTools` only approves
+    the tools it names; a tool outside it is still offered, and a permission rule in the
+    operator's own settings could approve it. Only the first provider takes this: the second
+    is held to a read-only sandbox instead."""
+    if provider != PROVIDERS[0]:
+        return []
+    return ["--tools", ",".join(_grant_names(grant))]
+
+
 def build_argv(
     executable: str,
     model: str | None,
@@ -50,6 +87,7 @@ def build_argv(
             "-",
         ]
     argv = [executable, "-p", prompt, "--output-format", "json", "--allowedTools", TOOLS]
+    argv += tool_surface_flags(provider, TOOLS)
     for d in read_dirs:
         argv += ["--add-dir", str(d)]
     if model:
@@ -147,6 +185,16 @@ def mining_answer(text: str, provider: str):
     return json_in(text)
 
 
+def refusal(provider: str, stdout: str | None) -> str:
+    """Why a command that exited non-zero said nothing on its error stream: the answer text in
+    its envelope when it printed one, otherwise whatever it printed."""
+    envelope = json_in(stdout)
+    key = ANSWER_KEYS.get(provider)
+    if key and isinstance(envelope, dict) and isinstance(envelope.get(key), str):
+        return envelope[key].strip()
+    return (stdout or "").strip()
+
+
 @dataclass(frozen=True)
 class Turn:
     """What one started command left behind, for the lane to read.
@@ -206,7 +254,15 @@ def ask(
             output_path=output_path,
         )
         input_kwargs = {"input_text": prompt} if provider == "codex" else {}
-        proc = run(argv, domain=MODEL, cwd=repo, env=env, timeout=timeout, **input_kwargs)
+        proc = run(
+            argv,
+            domain=MODEL,
+            cwd=repo,
+            env=env,
+            timeout=timeout,
+            encoding="utf-8",
+            **input_kwargs,
+        )
         stdout = proc.stdout or ""
         if output_path is not None and output_path.exists():
             stdout = output_path.read_text(encoding="utf-8", errors="replace")

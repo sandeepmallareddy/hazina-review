@@ -99,3 +99,23 @@ def test_the_default_output_directory_is_not_the_scanners():
     # Run one after the other with no flags, the two tools would otherwise share a folder,
     # and a review removes an index file the scanner still writes there.
     assert cli.build_parser().parse_args(["repo"]).out == "hazina-review-out"
+
+
+def test_no_remote_probe_reaches_the_run_and_is_off_by_default(monkeypatch, tmp_path):
+    assert _asked_for(monkeypatch, tmp_path)["no_remote_probe"] is False
+    assert _asked_for(monkeypatch, tmp_path, "--no-remote-probe")["no_remote_probe"] is True
+
+
+@pytest.mark.parametrize(("flag", "expected"), [([], True), (["--no-remote-probe"], False)])
+def test_no_remote_probe_reaches_the_startup_checks(monkeypatch, tmp_path, flag, expected):
+    seen = []
+
+    def _checks(*args, **kwargs):
+        seen.append(kwargs["remote_probe"])
+        return [preflight.Result(preflight.GIT, preflight.OK, "Fine.")]
+
+    monkeypatch.setattr(preflight, "run_checks", _checks)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cli.main(["--check", "--out", str(tmp_path / "o"), *flag, str(repo)])
+    assert seen == [expected]

@@ -18,14 +18,14 @@ __all__ = ["plan"]
 
 def _read_text(path: Path, cap: int = 200_000) -> str:
     try:
-        return path.read_text(errors="replace")[:cap]
+        return path.read_text(encoding="utf-8", errors="replace")[:cap]
     except OSError:
         return ""
 
 
 def _read_json(path: Path):
     try:
-        return json.loads(path.read_text(errors="replace"))
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
 

@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         f"repository's files land in <out>/<its local directory name>/ -- friendly, so "
         f"the results are easy to find on this machine; a repeated directory name is "
         f"suffixed -2, -3. Inside {ZIP_NAME} the same folder is packed under its "
-        f"anonymous handle instead, so no directory name travels with it. See "
+        f"anonymous handle instead (the repository's row still carries its name). See "
         f"INDEX.local.txt, written in <out> after the run, for the map between the two.",
     )
     parser.add_argument(
@@ -180,7 +180,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Do not write {ZIP_NAME}. One archive of this run's output folders is "
         f"written beside the output directory by default -- for a single repository as "
         f"much as for several -- with each folder renamed to its anonymous handle as it "
-        f"is packed, so the friendly directory names on disk never appear inside it.",
+        f"is packed, so the zip's folder names are digests, not your directory names (each "
+        f"repository's row does carry its name).",
+    )
+    parser.add_argument(
+        "--no-remote-probe",
+        action="store_true",
+        help="Make no network call. By default a run makes three: `git ls-remote` on the "
+        "repository's origin (using your own git login), one anonymous GitHub API request "
+        "for GitHub remotes, and the package manager's audit after a full build, which sends "
+        "dependency names and versions. With this flag all three are skipped and their "
+        "fields are left empty.",
     )
     parser.add_argument("--version", action="version", version=f"hazina_scan {__version__}")
     return parser
@@ -303,11 +313,11 @@ def output_names(repos: list[Path]) -> list[str]:
     never sees these names -- see `_HandleAllocator`, which names the packed copy after
     tree content instead.
     """
-    own = {(repo.name or "repo").casefold() for repo in repos}
+    own = {orchestrator.folder_name(repo).casefold() for repo in repos}
     taken: set[str] = set()
     names: list[str] = []
     for repo in repos:
-        name = base = repo.name or "repo"
+        name = base = orchestrator.folder_name(repo)
         n = 1
         while name.casefold() in taken or (n > 1 and name.casefold() in own):
             n += 1
@@ -532,6 +542,7 @@ def measure_one(
             timeout_build=args.timeout_build,
             max_build_projects=args.max_build_projects,
             full_attempt_seconds=args.full_attempt_seconds,
+            no_remote_probe=args.no_remote_probe,
         )
         handle = allocator.claim(row["fake_repo_name"])
         target = out_dir / name
@@ -666,7 +677,7 @@ LOCAL_ONLY_MARK = ".local."
 INDEX_HEADER = (
     "# hazina_scan index -- LOCAL ONLY. This file is not included in hazina-out.zip.",
     "# Folders here carry your repository's folder name. Inside the zip each is renamed "
-    "to its anonymous handle.",
+    "to its anonymous handle; the repository's row carries its name.",
     "# Send hazina-out.zip, not this folder.",
 )
 

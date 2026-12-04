@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -127,6 +128,18 @@ def build_parser() -> argparse.ArgumentParser:
         f"(default {orchestrator.DEFAULT_MAX_BUILD_PROJECTS}).",
     )
     parser.add_argument(
+        "--no-remote-probe",
+        dest="no_remote_probe",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Make no network call while measuring. By default a run makes three: "
+        "`git ls-remote` on each repository's origin (using your own git login), one "
+        "anonymous GitHub API request for GitHub remotes, and the package manager's audit "
+        "after a full build, which sends dependency names and versions. With this flag all "
+        "three are skipped and their fields are left empty.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="only check that everything a run needs is in place, then exit",
@@ -147,8 +160,11 @@ def _say(done: dict) -> None:
     # repository's outcome is in the summary and the log, in plain words.
     for result in done["results"]:
         if result["error"]:
-            print(f"{result['name']}: FAILED -- {result['error']}")
-    if any(result.get("written") for result in done["results"]):
+            print(f"{result['name']}: FAILED -- {result['error'].split(':')[0]}")
+    written = [result for result in done["results"] if result.get("written")]
+    if len(written) == 1 and written[0].get("real_repo_name"):
+        print(f"Repository: {written[0]['real_repo_name']}")
+    if written:
         print(f"Results: {done['out_dir']}")
     if done["zip"] is not None:
         print(f"Zip to send: {done['zip']}")
@@ -211,8 +227,75 @@ def _already_done(out_dir: Path) -> int:
 
 
 #: Exit codes: 0 every repository is done; 1 the run went to the end and some repository is
-#: not; 2 a usage error, a failed check before the run, or a run that stopped early.
+#: not (what could be measured is written); 2 refused (a usage error, a failed check, another
+#: run in the folder) or a run that stopped early, to be resumed; 3 a crash in this tool.
+EXIT_CRASH = 3
+
+
+def _crashed(
+    exc: BaseException, out: Path | None, *, zipping: bool = False, repos: list | None = None
+) -> int:
+    """Say that this tool failed, and keep what we need to find why: the crash record goes
+    in the support log when this run opened one, else in a file of its own beside the results
+    (the current folder when there is no such folder). One crash path for every kind of
+    failure."""
+    lines = support.crash_record(exc, repos)
+    where = None
+    if out is not None and (out / support.LOG_NAME).is_file():
+        try:
+            log = support.Log(out)
+            for line in lines:
+                log.write(line)
+            where = log.path
+        except (OSError, ValueError):
+            where = None
+    if where is None:
+        folder = out if out is not None and out.is_dir() else Path.cwd()
+        where = folder / support.CRASH_NAME
+        try:
+            # The current folder may be a checkout: never through a link, never on a pipe.
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            # O_BINARY and newline="\n": on Windows the C runtime would otherwise double the
+            # line endings (see fileguard).
+            flags |= getattr(os, "O_BINARY", 0)
+            fd = os.open(where, flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as handle:
+                handle.write("".join(f"{support.scrub(line)}\n" for line in lines))
+        except OSError:
+            where = None
+    # A full disk and too little memory are the machine's: plain words and the fix, on the
+    # same path, with the same record in the log.
+    kind = support.failure_kind(exc)
+    if kind:
+        resume = support.resume_command(out) if out is not None else None
+        words = f"hazina-review stopped: {support.failure_words(kind, resume)}"
+    else:
+        words = "hazina-review stopped because of a fault in this tool, not in your repository."
+    if zipping:
+        words += f" The zip was not written, but your four files are still in {out}."
+    words += (
+        f" The details are in {where}; email that file to {support.SUPPORT_ADDRESS}."
+        if where is not None
+        else f" Please email {support.SUPPORT_ADDRESS} what is above."
+    )
+    print(words)
+    return EXIT_CRASH
+
+
 def main(argv: list[str] | None = None) -> int:
+    where: dict = {}
+    try:
+        return _main(argv, where)
+    except run.ZipFailed as failed:
+        return _crashed(
+            failed.__cause__ or failed, where.get("out"), zipping=True, repos=where.get("repos")
+        )
+    except Exception as exc:  # noqa: BLE001 -- the last stop; Ctrl-C and exit codes pass
+        return _crashed(exc, where.get("out"), repos=where.get("repos"))
+
+
+def _main(argv: list[str] | None, where: dict) -> int:
     parser = build_parser()
     # Intermixed, so repositories may be named before and after an option such as --all.
     args = parser.parse_intermixed_args(argv)
@@ -247,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
         # `--all code` with `code/api` names one checkout twice; it is reviewed once.
         repos = list(dict.fromkeys(Path(r).expanduser().resolve() for r in [*found, *args.repo]))
         out = Path(args.out)
+    where["out"] = out
+    # What a crash record must never name: the run's repositories, and so what is inside them.
+    where["repos"] = [Path(r.path) for r in progress.repos] if progress else list(repos)
     # An invalid limit is a command that cannot run, so it is refused before the checks, the
     # last of which is billed.
     try:
@@ -298,6 +384,32 @@ def _build(args) -> dict:
 
 
 def _run(args, repos: list[Path], out: Path, progress, skipped: list[Path]) -> int:
+    if args.check:
+        return _run_locked(args, repos, out, progress, skipped)
+    # Before the lock, which writes: an output folder that cannot be used is refused here, with
+    # nothing created, not found out by a crash.
+    unusable = preflight.check_output(out, [])
+    if unusable.state == preflight.FAILED:
+        return _refuse(f"{unusable.says} {unusable.fix}")
+    # Nor may the lock be written inside a checkout that is being reviewed.
+    blocker = scan._repo_containing(
+        Path(out).expanduser().resolve(), [r for r in repos if scan.is_git_repo(r)]
+    )
+    if blocker is not None:
+        return _refuse(
+            f"--out would write inside the repository being reviewed, {blocker}. Choose a "
+            f"directory outside it, for example --out {blocker.parent / run.DEFAULT_OUT}"
+        )
+    # Before the checks, whose lines go into the log: a second run in the folder must touch
+    # none of the first run's files.
+    try:
+        with support.lock(out):
+            return _run_locked(args, repos, out, progress, skipped)
+    except (run.Refused, support.UnsafeRunFile) as refused:
+        return _refuse(str(refused))
+
+
+def _run_locked(args, repos: list[Path], out: Path, progress, skipped: list[Path]) -> int:
     # The run's own two files first: something else at either name is refused before the
     # checks, the last of which is billed.
     try:
@@ -315,6 +427,7 @@ def _run(args, repos: list[Path], out: Path, progress, skipped: list[Path]) -> i
         out,
         model_check=not args.skip_model_check,
         build_level=args.build_level,
+        remote_probe=not args.no_remote_probe,
     )
     # Every line goes into the support log once the run starts; a check alone writes none.
     logged = not args.check and preflight.passed(checked)
@@ -351,9 +464,12 @@ def _run(args, repos: list[Path], out: Path, progress, skipped: list[Path]) -> i
         )
     except (ProviderUnavailable, ProviderNotIsolated, run.Refused, support.UnsafeRunFile) as stop:
         return _refuse(str(stop))
-    _say(done)
     lines, code = support.report(done, sys.stderr)
-    for line in lines:
-        print(line, file=sys.stderr)
-    sys.stderr.flush()
+    try:
+        _say(done)
+        for line in lines:
+            print(line, file=sys.stderr)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass  # the terminal was closed: the progress file and the log hold the same
     return code

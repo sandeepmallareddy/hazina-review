@@ -84,16 +84,26 @@ def test_a_missing_command_fails_and_says_to_install_it(monkeypatch):
 
 def test_a_version_offering_every_flag_passes(monkeypatch):
     known = registry._known(FIRST)
-    monkeypatch.setattr(registry, "help_of", lambda *a: "\n".join(known.isolation))
+    monkeypatch.setattr(registry, "help_of", lambda *a: "\n".join(known.required))
     assert preflight.check_flags(FIRST, "/usr/bin/x").state == preflight.OK
 
 
 def test_a_version_lacking_a_flag_fails_and_names_it(monkeypatch):
     known = registry._known(FIRST)
-    monkeypatch.setattr(registry, "help_of", lambda *a: "\n".join(known.isolation[1:]))
+    monkeypatch.setattr(registry, "help_of", lambda *a: "\n".join(known.required[1:]))
     result = preflight.check_flags(FIRST, "/usr/bin/x")
     assert result.state == preflight.FAILED
-    assert known.isolation[0] in result.says and "upgrade" in result.fix.lower()
+    assert known.required[0] in result.says and "upgrade" in result.fix.lower()
+
+
+def test_a_command_without_the_tools_flag_is_refused_and_the_floor_is_named(monkeypatch):
+    known = registry._known(FIRST)
+    offered = "\n".join(flag for flag in known.required if flag != "--tools")
+    monkeypatch.setattr(registry, "help_of", lambda *a: offered)
+    result = preflight.check_flags(FIRST, "/usr/bin/x")
+    assert result.state == preflight.FAILED
+    assert "--tools" in result.says
+    assert "upgrade" in result.fix.lower() and "2.1.248" in result.fix
 
 
 # --- 3. signed in ----------------------------------------------------------------------------
@@ -367,7 +377,7 @@ def _fake_provider(monkeypatch, reply):
     `(exit status, stdout, stderr)` or raises; the argv and environment are ask's own."""
     seen = []
 
-    def fake_run(argv, *, domain, cwd, env, timeout, input_text=None):
+    def fake_run(argv, *, domain, cwd, env, timeout, input_text=None, encoding=None):
         seen.append({"argv": argv, "cwd": cwd, "env": env, "timeout": timeout})
         token = (Path(cwd) / preflight.PROBE_NAME).read_text(encoding="utf-8").strip()
         code, out, err = reply(token, argv)
@@ -459,14 +469,14 @@ def everything_passes(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setattr(registry.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(
-        registry, "help_of", lambda exe, probe=(): "\n".join(registry._known(FIRST).isolation)
+        registry, "help_of", lambda exe, probe=(): "\n".join(registry._known(FIRST).required)
     )
     _status_run(monkeypatch, lambda argv: _completed(argv, 0, json.dumps({"loggedIn": True})))
     return _fake_provider(monkeypatch, lambda token, argv: (0, _envelope(token), ""))
 
 
 def test_every_check_passes_in_order(everything_passes, py_repo, tmp_path):
-    results = preflight.run_checks(FIRST, None, [py_repo], tmp_path / "o")
+    results = preflight.run_checks(FIRST, None, [py_repo], tmp_path / "o", remote_probe=False)
     assert [r.name for r in results] == [
         preflight.INSTALLED,
         preflight.FLAGS,
@@ -475,6 +485,8 @@ def test_every_check_passes_in_order(everything_passes, py_repo, tmp_path):
         preflight.GIT,
         f"{preflight.REPO} {py_repo.name}",
         preflight.OUTPUT,
+        f"{preflight.DISK} (output)",
+        preflight.MEMORY,
         preflight.MODEL,
     ]
     assert preflight.passed(results)
@@ -482,12 +494,16 @@ def test_every_check_passes_in_order(everything_passes, py_repo, tmp_path):
 
 
 def test_skipping_the_model_check_skips_only_that_check(everything_passes, py_repo, tmp_path):
-    results = preflight.run_checks(FIRST, None, [py_repo], tmp_path / "o", model_check=False)
-    assert [r.state for r in results[:-1]] == [
+    results = preflight.run_checks(
+        FIRST, None, [py_repo], tmp_path / "o", model_check=False, remote_probe=False
+    )
+    # The memory line is skipped on a machine that does not say; it is not what is tested.
+    assert [r.state for r in results[:-1] if r.name != preflight.MEMORY] == [
         preflight.OK,
         preflight.OK,
         preflight.OK,
         preflight.SKIPPED,
+        preflight.OK,
         preflight.OK,
         preflight.OK,
         preflight.OK,
