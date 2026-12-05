@@ -28,8 +28,5 @@ def plan(project, scratch: Path, env: dict, timeout: int, restore: list) -> dict
         "discover": (["bundle", "exec", "rspec", "--dry-run", "--no-color"], "rspec_dry"),
         "test": (["bundle", "exec", "rspec", "--no-color"], "rspec"),
         "coverage": None,
-        "coverage_reason": (
-            "simplecov only reports coverage when the project's own spec helper already "
-            "configures it"
-        ),
+        "coverage_reason": ("simplecov only reports when the project already configures it"),
     }

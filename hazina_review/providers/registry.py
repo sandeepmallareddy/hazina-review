@@ -279,8 +279,22 @@ def prompt_note(provider: str) -> str:
     return _known(provider).prompt_note
 
 
+#: Suffixes tried, in this order, before the bare name. Each name is looked up across the whole
+#: PATH before the next one is tried, so a native `.exe` in a later folder beats a batch shim
+#: in an earlier one. The order is the same on every OS. On WSL, where the Windows PATH is
+#: appended, a Windows `claude.exe` can be picked over the Linux `claude` (kept as is).
+_LOOKUP_SUFFIXES = {"claude": (".exe", ".com", "")}
+
+
+def _lookup_names(name: str) -> tuple[str, ...]:
+    return tuple(name + suffix for suffix in _LOOKUP_SUFFIXES.get(name, (".exe", "")))
+
+
 def resolve(provider: str) -> str:
-    found = shutil.which(_known(provider).name)
+    found = next(
+        (path for name in _lookup_names(_known(provider).name) if (path := shutil.which(name))),
+        None,
+    )
     if not found:
         raise ProviderUnavailable(
             f"the `{provider}` command is not on this machine. Install it and sign in. This "

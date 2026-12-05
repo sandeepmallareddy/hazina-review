@@ -7,6 +7,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+### Changed
+
+- Build block (`ext_signals.build`): the fixed sentences are reworded (runtime notes, remediation
+  notes, coverage reasons, aggregate reasons, the index reason, the observed-runnability reason,
+  the `--no-build` and budget notes and both build-level fallback reasons). No count, level or
+  class changed.
+- Build block: `note`, `error`, `agentic_fallback_reason`, `coverage_method`,
+  `coverage_unsupported_reason` and `toolchain` are written only when the build path sets them.
+  They were written as null on every path before, and `toolchain` is absent when a build is
+  skipped. No count, level or class changed.
+- Keys in `codebase_repo_mining.json`, in `material`, in `ext_signals` and in
+  `ext_signals.build` are written in a fixed order.
+- Windows: when the only AI tool found is a `.cmd` or `.bat` file, the instruction is sent on
+  standard input, and `census_platform_note` says so.
+- The AI tool's command is looked up as `.exe`, then `.com`, then the bare name, each across the
+  whole PATH, on every system.
+- Client screen: `unsupported_lockfile` and `rate_limited` have plain sentences; a capped secret
+  scan is information, not a "left empty" line.
+
+### Fixed
+
+- `has_client`, `has_server`, `app_layer_count`: a layer comes from framework dependencies and
+  marker files in the root and up to four folders down, never from the language of a source file.
+  A Go, Rust, Java or C# command-line tool, library or game is not a server; a Kotlin Spring or
+  Ktor service is not a client; a Java Android app is a client. Every framework in the client
+  and server lists can be detected, and more are listed (Pyramid, Sanic, Litestar, Falcon,
+  Bottle, Apollo Server, Spring MVC, Vert.x, Javalin, Dropwizard, CodeIgniter, CakePHP, Yii,
+  Vapor; Compose, JavaFX, Qwik, Lit, Ember, Ionic, Capacitor, NativeScript). A server framework
+  counts only as a shipped dependency (not `devDependencies`, `[dev-dependencies]`, extras,
+  dependency groups, `require-dev` or a Gemfile development or test group); client frameworks
+  still count from dev dependencies. Go `// indirect` requirements are not read as the
+  repository's own. Folders for docs, examples, playground, demo, e2e, cypress, benchmark and
+  `template-*`, and folders with a sample or test word as a whole word in the name, are skipped.
+  For .NET only the web SDK or the ASP.NET Core shared framework is a server; Blazor
+  WebAssembly, MAUI, WPF, Windows Forms and Avalonia are clients. An Xcode project is a client
+  only when it builds an app. Python `requirements/base.txt` style files count.
+- Gemfile groups: `if`, `case` and similar blocks inside a dev group do not close it early, the
+  older `:group => :test` form is read, a one-line `group :test do ... end` does not leave the
+  group open, and the gems inside a one-line group count with that group's dev or shipped status.
+- `vuln_audit_reason`: a requirements file is audited when every package line is pinned with
+  `==`; it is `unsupported_lockfile` when pinned but holding `-e`, `-r`, `-c`, URL or path lines,
+  and `no_lockfile` when a package is unpinned (a `===` line counts as unpinned). Pip options
+  (`--index-url`, `--no-index`, `--require-hashes`, `--no-deps`, `--use-feature` and the like) and
+  comments are ignored. Dev, docs, test, lint and CI requirement files are never audited. A
+  repository whose only lockfile is of a kind we do not audit (uv.lock, poetry.lock,
+  Pipfile.lock, Cargo.lock, Gemfile.lock, go.sum, yarn v1, ...) is `unsupported_lockfile`, not
+  `no_lockfile`. `npm-shrinkwrap.json` is audited like `package-lock.json`.
+- `public_on_host`: a renamed repository (one 301, 302, 307 or 308 redirect to api.github.com) is
+  read, `www.github.com` remotes are accepted, and GitHub's anonymous rate limit gives the new
+  reason `rate_limited`, not `unreachable`. SECURITY.md says the probe may make two requests.
+- `secret_findings_*`: files that start with a UTF-16 or UTF-32 byte-order mark are decoded and
+  scanned; text over 1 MB is scanned in overlapping blocks up to 64 MB (past that, a note says
+  so); a token cut by a block edge is counted once; the private-key pattern covers ENCRYPTED,
+  OPENSSH, EC, DSA and PGP blocks; GitHub fine-grained tokens, Stripe restricted keys,
+  model-provider keys and Slack workspace and older bot tokens are found; AWS documentation keys
+  (ending `EXAMPLE`) and Slack placeholders such as `xoxb-your-bot-token` are not secrets; a
+  JWT-shaped token in a documentation file is not counted; a long run of `-eyJ` is not slow. Secrets
+  only on other branches are still not counted.
+- `binary_*`: a Git LFS pointer file counts as a binary blob of the size it declares; a size over
+  19 digits is ignored.
+- `bus_factor`, `top_author_commit_share`: identities that share an email, a folded two-part name
+  or a GitHub noreply login count as one person; two people with the same lone first name are
+  not joined through one noreply address; placeholder identities (`Your Name`, `root`, `admin`,
+  `ubuntu`, `ec2-user`, `you@example.com`, `user@host.(none)`, example subdomains, `.local`,
+  cloud hosts, and machine names of the form `ip-10-0-0-5`) join nobody. A real domain such as
+  `ip-label.com` is not a placeholder.
+- `ticket_ref_commit_count`, `_share`: keys made from standard or technology words (X86, SHA3,
+  ARM64, HTTP2, BASE, PY, WIN, VS, X509, IPV, MP, CVE, ...) are not ticket references, and
+  platform names that are also project keys (IOS, ANDROID, JDK, ...) count when the number has
+  three or more digits.
+- `loc_written_before_2022_12`: defined as non-test source lines whose last change (author date,
+  plain `git blame -w`) is before 2022-12. Moved code and reformatting reset the date, so it is a
+  floor; backdated author dates are not detected.
+- `ext_signals.extended.license_family`: every root licence file is read (COPYING plus
+  COPYING.LESSER is weak copyleft; `LICENSE-MIT` style dual-licence files take the most
+  permissive family), and a recognised root licence file wins over the manifest. `SEE LICENSE IN
+  <file>` reads that file inside the repository (a custom terms file gives `other`); dot-named
+  dual-licence files (`LICENSE.GPL` + `LICENSE.MIT`) are a dual licence; a LICENSE that only
+  points at sibling files is set aside, but one that also carries its own grant wording is a
+  real licence; COPYING.LIB is read like COPYING.LESSER; a lone third-party notice file gives
+  `other`; a lone `UNLICENSE` still gives `license_present` true. BSD text, Boost, CC0, Python,
+  Unlicense, WTFPL, Artistic-2.0, CC-BY-3.0/4.0 and BSL-1.0 are permissive; EUPL and OSL are strong
+  copyleft; CDDL and GPL with a linking exception are weak; source-available licences (BUSL,
+  BSL-1.1, FSL, Fair Core License, SSPL, Elastic, Commons Clause, PolyForm) are `other`, and a
+  source-available verdict from any main file outvotes a permissive one, judged by the earliest
+  licence name in the text; `proprietary` and `UNLICENSED` are `proprietary`.
+- `copyleft_dependency_count`, `strong_copyleft_dependency_count`, `copyleft_conflict`: a
+  composer licence array is a choice, not a sum; npm counts only installed third-party packages
+  (not workspace sources, `link` stubs, `dev` or `extraneous` entries; `devOptional` still
+  counts); when an npm lockfile is present in a format not read (package-lock v1, yarn, pnpm)
+  the counts and `copyleft_conflict` are `null`. `copyleft_conflict` is true for any project
+  that is not strong copyleft itself when a strong copyleft dependency is present.
+
 ## [0.2.0] - 2026-12-05
 
 ### Changed

@@ -981,3 +981,152 @@ def test_the_zip_has_its_own_name_and_leaves_the_scanners_zip_alone(ready, tmp_p
     assert run.ZIP_NAME == "hazina-review-out.zip" != scan_cli.ZIP_NAME
     assert (out.parent / run.ZIP_NAME).is_file()
     assert other.read_bytes() == b"the scanner's archive"
+
+
+# --- the order of the keys is fixed: same keys and values in another order still show in a diff
+# Same keys and values, a different position, shows up in any text diff of the files. These pin the
+# positions.
+
+IDENTITY = ["repo_id", "measurer_version", "provider", "model", "mined_at"]
+COUNTS = [
+    "total_candidates",
+    "n_net_new",
+    "n_agentic",
+    "n_bug_repair",
+    "n_repo_evolution",
+]
+
+
+def _mining_doc(out, repo):
+    return json.loads((out / repo.name / "codebase_repo_mining.json").read_text(encoding="utf-8"))
+
+
+def test_the_mining_file_opens_with_the_identity_keys_after_an_answer(
+    ready, monkeypatch, tmp_path, py_repo
+):
+    monkeypatch.setattr(mining, "ask", _answers([{"type": "bug_repair", "description": GOOD}]))
+    _review(py_repo, tmp_path / "o")
+    keys = list(_mining_doc(tmp_path / "o", py_repo))
+    assert keys[:5] == IDENTITY
+    assert keys == [*IDENTITY, *COUNTS, "scored", "mined_task_summaries"]
+
+
+def test_the_mining_file_opens_with_the_identity_keys_when_no_turn_was_taken(
+    ready, monkeypatch, tmp_path
+):
+    repo = make_repo(tmp_path, {"a.py": "x = 1\n"}, commits=[], name="fresh")
+    monkeypatch.setattr(census, "ask", lambda *a, **k: pytest.fail("a turn was started"))
+    cli.main([str(repo), "--out", str(tmp_path / "o")])
+    keys = list(_mining_doc(tmp_path / "o", repo))
+    assert keys[:5] == IDENTITY
+    assert keys == [
+        *IDENTITY,
+        *COUNTS,
+        "scored",
+        "mined_task_summaries",
+        "mine_unavailable_reason",
+    ]
+
+
+def test_the_mining_file_starts_with_the_identity_keys():
+    lane = {**mining.score([]), "provider": PROVIDER, "model": None}
+    doc = run.mining_document(lane, "repo-000000000000", "2026-01-01T00:00:00+00:00")
+    assert list(doc)[:5] == ["repo_id", "measurer_version", "provider", "model", "mined_at"]
+
+
+def _written_material(out, repo):
+    return json.loads((out / repo.name / "measurement.json").read_text())["material"]
+
+
+def test_the_shim_note_leads_the_platform_note_and_keeps_its_place(
+    ready, monkeypatch, tmp_path, py_repo
+):
+    monkeypatch.setattr(ask_mod, "resolve", lambda provider: "C:/tools/provider.cmd")
+    out = tmp_path / "o"
+    _review(py_repo, out)
+    material = _written_material(out, py_repo)
+    keys = list(material)
+    assert keys.index("census_platform_note") == keys.index("model") + 1
+    said = material["census_platform_note"]
+    assert said.startswith(ask_mod.SHIM_NOTE) and said != ask_mod.SHIM_NOTE
+
+
+def test_without_a_shim_the_platform_note_is_the_clock_alone(ready, monkeypatch, tmp_path, py_repo):
+    monkeypatch.setattr(ask_mod, "resolve", lambda provider: "/usr/bin/provider")
+    out = tmp_path / "o"
+    _review(py_repo, out)
+    material = _written_material(out, py_repo)
+    assert ask_mod.SHIM_NOTE not in material["census_platform_note"]
+    assert list(material).index("census_platform_note") > list(material).index("task_type_counts")
+
+
+#: The `material` block's keys as measurement.json holds them, in their documented order.
+_BLOCK_START = ("ok", "provider", "model")
+_COUNTS = (
+    "n_complex_logic",
+    "n_substantial_features",
+    "n_defect_repairs",
+    "n_work_units",
+    "n_net_new_capabilities",
+    "n_repo_evolutions",
+    "n_performance_work",
+    "n_hardening_work",
+    "n_integration_work",
+)
+_RUN_END = ("task_type_counts", "census_platform_note")
+MATERIAL_ORDER_ANSWERED = [
+    *_BLOCK_START,
+    "themes",
+    *_COUNTS,
+    "defect_repairs_with_regression_test",
+    "minable_ideas_total",
+    "n_minable_ideas",
+    "minable_ideas",
+    "self_contained",
+    "logic_depth",
+    "material_summary",
+    "census_hit_cap",
+    "timed_out",
+    "census_attempts",
+    "redacted_from_examples",
+    "what_i_could_not_assess",
+    "probe",
+    "scored",
+    *_RUN_END,
+]
+MATERIAL_ORDER_FAILED = [
+    *_BLOCK_START,
+    "error",
+    "census_failure_kind",
+    "census_retryable",
+    "census_attempts",
+    "census_error_detail",
+    "logic_depth",
+    "self_contained",
+    "minable_ideas_total",
+    "n_minable_ideas",
+    "defect_repairs_with_regression_test",
+    *_COUNTS,
+    "timed_out",
+    "probe",
+    "scored",
+    "logic_depth_unavailable_reason",
+    *_RUN_END,
+]
+
+
+def test_the_material_block_is_written_in_the_documented_order_when_answered(
+    ready, tmp_path, py_repo
+):
+    out = tmp_path / "o"
+    _review(py_repo, out)
+    assert list(_written_material(out, py_repo)) == MATERIAL_ORDER_ANSWERED
+
+
+def test_the_material_block_is_written_in_the_documented_order_when_failed(
+    ready, monkeypatch, tmp_path, py_repo
+):
+    monkeypatch.setattr(census, "ask", _answers(None, "timeout"))
+    out = tmp_path / "o"
+    _review(py_repo, out)
+    assert list(_written_material(out, py_repo)) == MATERIAL_ORDER_FAILED

@@ -24,6 +24,7 @@ COUNTS = (
 def _scored(payload=None, **over):
     block = {
         **census.score(payload or {"complex_logic": [GOOD]}),
+        "probe": census.PROBE,
         "provider": PROVIDERS[0],
         "model": None,
         "scored": True,

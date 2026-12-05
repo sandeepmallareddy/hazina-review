@@ -924,10 +924,10 @@ def build_lane(
     left = int(min(reserve.remaining(), deadline.remaining()))
     if left < build_probe.MIN_PHASE_SECONDS:
         result["build_level_fallback_reason"] = (
-            f"the suite did not finish inside its {int(attempt)} second share of the build "
-            f"budget, and too little of the budget was left to finish the measurement at "
-            f"the cheaper level; the executed indices are null with a reason rather than "
-            f"scored low"
+            f"the full run did not finish inside its {int(attempt)} second share of the build "
+            f"budget, and too little of the budget remained to complete the measurement at "
+            f"the discover level; the executed indices are null with a reason, never a low "
+            f"band"
         )
         say(f"[build] {result['build_level_fallback_reason']}")
         return result
@@ -941,10 +941,10 @@ def build_lane(
     )
     fallback["build_level_requested"] = "full"
     fallback["build_level_fallback_reason"] = (
-        f"the suite did not finish inside its {int(attempt)} second share of the build "
-        f"budget, so the measurement was finished at the cheaper level with the {left} "
-        f"seconds that were left; dependencies, the build and the test listing are executed "
-        f"facts, the suite itself never ran, and the executed index is unscored with a "
+        f"the full run did not finish inside its {int(attempt)} second share of the build "
+        f"budget, so the measurement was completed at the discover level with the {left} "
+        f"seconds that remained; dependencies, the build and test enumeration are executed "
+        f"facts, the suite was not run, and the full-level index is unscored with a "
         f"reason rather than scored low"
     )
     say(f"[build] {fallback['build_level_fallback_reason']}")
@@ -1001,7 +1001,7 @@ def _extended_block(
     repo: Path,
     full_name: str | None,
     tree_raw: dict,
-    languages_outside_tests,
+    layer_paths,
     line_dates,
     line_dates_complete: bool,
     objects_raw: dict,
@@ -1017,9 +1017,7 @@ def _extended_block(
     block.update(history_raw or {})
     block.update(
         _guarded(
-            lambda: extended.from_tree(
-                repo, {**tree_raw, "_languages_outside_tests": languages_outside_tests}
-            ),
+            lambda: extended.from_tree(repo, {**tree_raw, "_layer_paths": layer_paths}),
             {},
         )
     )
@@ -1151,9 +1149,9 @@ def _measure(
 
         digest = results["digest"]
         tree_raw = results["tree"]
-        # Languages seen outside test code, for a later reader: out before classifying and
+        # The file list for the application-layer reader: out before classifying and
         # enforcing, so it never reaches the output.
-        _languages_outside_tests = tree_raw.pop("_languages_outside_tests", None)
+        _layer_paths = tree_raw.pop("_layer_paths", None)
         git_raw, git_block = results["git"]
         structure_raw = results["structure"]
         history_raw = results["history"]
@@ -1256,7 +1254,7 @@ def _measure(
         repo,
         full_name,
         tree_raw,
-        _languages_outside_tests,
+        _layer_paths,
         _line_dates,
         _line_dates_complete,
         objects_raw,
@@ -1286,9 +1284,9 @@ def _measure(
         "ext_signals": {
             "structure": structure_raw,
             "history": history_raw,
+            "build": build_raw,
             "authenticity": authenticity_raw,
             "sourcing": sourcing_raw,
-            "build": build_raw,
             "extended": extended_block,
         },
     }

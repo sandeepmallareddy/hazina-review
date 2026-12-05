@@ -16,7 +16,7 @@ from pathlib import Path
 
 from hazina_review import prompts, sentences
 from hazina_review.providers import registry
-from hazina_review.providers.ask import Turn, ask, census_answer
+from hazina_review.providers.ask import Turn, ask, census_answer, shim_note
 
 CATEGORIES = (
     "complex_logic",
@@ -372,19 +372,20 @@ def unscored(
             f"; the lane was capped at {int(seconds)} seconds and every material measurement "
             "is reported unmeasured rather than scored low"
         )
+    # The keys are written in the documented order.
     return {
-        **unmeasured(),
-        "probe": PROBE,
+        "ok": False,
         "provider": provider,
         "model": model,
-        "scored": False,
-        "ok": False,
         "error": said,
         "census_failure_kind": kind,
         "census_retryable": bool(again),
         "census_attempts": attempts,
         "census_error_detail": detail,
+        **unmeasured(),
         "timed_out": kind == "timeout",
+        "probe": PROBE,
+        "scored": False,
         "logic_depth_unavailable_reason": reason,
     }
 
@@ -419,7 +420,6 @@ def score(payload: dict, attempts: int = 1) -> dict:
     removed = set(summary_removed).union(*(gone for _, gone in cleaned.values()))
     could_not = " ".join(str(payload.get("what_i_could_not_assess") or "").split())
     return {
-        "probe": PROBE,
         "themes": themes,
         **{f"n_{name}": n for name, n in counts.items()},
         "defect_repairs_with_regression_test": with_test,
@@ -443,6 +443,19 @@ def prompt(history: Path | str = "{history}") -> str:
     """The instruction, with `history` named as the directory the brief was written to. Left
     out, the placeholder stands, which is how the text is read on its own."""
     return prompts.render("census", history=history)
+
+
+def after_model(block: dict, note: str) -> dict:
+    """`block` with the platform note right after `model`, where the file documents it; with no
+    note to give, the block as it is."""
+    if not note:
+        return block
+    out: dict = {}
+    for key, value in block.items():
+        out[key] = value
+        if key == "model":
+            out["census_platform_note"] = note
+    return out
 
 
 def collect(
@@ -476,6 +489,7 @@ def collect(
     sleep = sleep or time.sleep
     jitter = jitter or random.random
     now = now or time.monotonic
+    said_of_shim = shim_note(provider)
     asked = registry.prompt_note(provider) + prompt(brief_dir)
     budget = float(max(1, int(timeout)))
     ends = now() + budget
@@ -521,13 +535,15 @@ def collect(
             seconds=timeout,
         )
         outcome.update(kind=kind or "unknown", returncode=status)
-        return block, None
+        return after_model(block, said_of_shim), None
     outcome.update(kind=None, returncode=status)
+    # The keys are written in the documented order.
     block = {
-        **score(answer, attempts),
+        "ok": True,
         "provider": provider,
         "model": model,
+        **score(answer, attempts),
+        "probe": PROBE,
         "scored": True,
-        "ok": True,
     }
-    return block, answer
+    return after_model(block, said_of_shim), answer

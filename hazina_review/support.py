@@ -291,10 +291,14 @@ _VULN_WHY = {
     "no_lockfile": "the repository has no lockfile",
     "not_installed": "the build did not install its packages",
     "tool_missing": "the audit tool could not be found",
+    "unsupported_lockfile": (
+        "this repository's lockfile type is not one the vulnerability check reads"
+    ),
 }
 _PUBLIC_WHY = {
     "unreachable": "the host could not be reached",
     "not_github": "the host is not GitHub",
+    "rate_limited": "GitHub limited anonymous requests from this machine; try again later",
 }
 
 

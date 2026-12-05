@@ -598,8 +598,8 @@ _REMEDIATION = [
             r"|private (registry|repository)|\.npmrc.*token|credentials",
             re.I,
         ),
-        "an artefact only the owning organisation can hand out is required before this builds, "
-        "so no change confined to the repository will make it build elsewhere",
+        "the build needs a private or internal artefact that cannot be obtained from outside the "
+        "originating organisation; nothing in the repository alone will fix it",
     ),
     (
         "substantial",
@@ -608,8 +608,8 @@ _REMEDIATION = [
             r"|artifact.*not found|end.?of.?life|no longer supported|deprecated runtime",
             re.I,
         ),
-        "at least one dependency can no longer be fetched at the version it is pinned to; "
-        "clearing it means choosing a replacement and reworking whatever calls into it",
+        "one or more declared dependencies are no longer obtainable at the pinned version, so "
+        "resolving this means finding replacements and adapting the code that uses them",
     ),
     (
         "moderate",
@@ -620,14 +620,14 @@ _REMEDIATION = [
             r"|Missing: .+ from lock file|could not resolve dependencies",
             re.I,
         ),
-        "the pinned dependency graph has no solution; rebuilding the lockfile, or loosening a "
-        "handful of version constraints, is the likely way through",
+        "the dependency graph does not resolve as pinned; regenerating the lockfile or relaxing "
+        "a small number of constraints is the likely fix",
     ),
     (
         "moderate",
         re.compile(r"compilation (error|failed)|cannot find symbol|parse error", re.I),
-        "the sources as checked in do not compile, which usually means generated code is absent "
-        "from the tree or the toolchain here is not the one they were written against",
+        "the project does not compile as checked in, which points at either missing generated "
+        "code or a toolchain version different from the one it was written against",
     ),
     (
         "trivial",
@@ -637,8 +637,8 @@ _REMEDIATION = [
             r"|wrong ruby version|JAVA_HOME|missing environment variable|\.env",
             re.I,
         ),
-        "what the project expects of its runtime, or of one environment variable, is not what it "
-        "found; supplying the variable or the expected version ought to be enough",
+        "the declared runtime or an environment variable does not match what is present; pinning "
+        "the expected version or supplying the variable should be sufficient",
     ),
 ]
 
@@ -958,24 +958,24 @@ def _confidence(failure_class: str, ecode: str) -> str:
 def _remediation(cls: str, log: str, toolchain: str | None) -> tuple[str, str]:
     """`(effort, notes)`. Reported and never scored: what a fix costs depends on the operator."""
     if cls == "NONE":
-        return "none", "As checked in, the dependencies resolve and the project builds."
+        return "none", "The project builds and its dependencies resolve as checked in."
     if cls == "ENVIRONMENT":
         return "trivial", (
-            f"What failed was this runner's environment, not the repository: the "
-            f"{toolchain or 'unknown'} toolchain was missing here or was the wrong version. A host "
-            f"carrying the expected runtime should be enough, and no penalty is recorded."
+            f"The failure was in the runner's environment rather than the repository "
+            f"({toolchain or 'unknown'} toolchain unavailable or mismatched). Running on a host "
+            f"with the expected runtime is likely sufficient; the repository is not penalised."
         )
     if cls == "TIMEOUT":
         return "unknown", (
-            "Nothing finished inside the time allowed, so whether the build would have "
-            "succeeded is simply unknown. Raise the build timeout and run it again to find out."
+            "The build did not finish inside the time limit, so nothing can be concluded about "
+            "whether it would have succeeded. Re-run with a longer --timeout-build to classify it."
         )
     for effort, pattern, note in _REMEDIATION:
         if pattern.search(log):
             return effort, note[0].upper() + note[1:] + "."
     return "unknown", (
-        "The build failed against no signature this tool recognises, so how much work it would "
-        "take cannot be read off the output. Somebody has to look at it."
+        "The build failed but the cause did not match a known signature, so the work required "
+        "cannot be estimated from the output alone. Manual inspection is needed."
     )
 
 
@@ -1639,21 +1639,21 @@ def _index_reason(level: str, skipped: bool, blocked_by: list[str], build_ok: bo
     handled elsewhere and this function is never reached for it.
     """
     if level != "full":
-        return "this build level never runs the suite, so the index has no executed term to sum"
+        return "the suite was not executed at this build level, so the index has no executed terms"
     if skipped:
-        return "the run's clock expired partway through, leaving some of the probe unrun"
+        return "part of the probe was skipped when the run's time budget was spent"
     if build_ok is None:
         return (
-            "no build verdict holds across the whole tree, so the index would be adding up "
-            "terms that were never actually observed"
+            "the build verdict could not be established across the whole tree, so the index "
+            "would sum terms that were never observed"
         )
     if blocked_by:
         return (
-            f"nothing ran a suite, and what stopped it belongs to "
+            f"no suite executed, for a reason attributed to "
             f"{_ATTRIBUTION_PROSE.get(blocked_by[0], 'a cause outside the repository')} "
-            f"rather than to the repository; those terms are missing here, not zero"
+            f"rather than to the repository, so its executed terms are absent, not zero"
         )
-    return "not one term of the index was executed"
+    return "the index has no executed terms"
 
 
 def _aggregate(records: list[dict], discovery: dict, level: str = "full") -> dict:
@@ -1706,53 +1706,52 @@ def _aggregate(records: list[dict], discovery: dict, level: str = "full") -> dic
         build_ok, reason = (
             None,
             (
-                "discovery found no project root at all, so nothing was attempted"
+                "no project root was discovered; nothing was attempted"
                 if discovery["no_manifest"]
-                else "the scan left out every root it found: "
+                else "every discovered root was omitted by the scan: "
                 + (", ".join(unreachable) or "reason unrecorded")
             ),
         )
     elif len(built) == len(required) and not unreachable and not skipped:
-        build_ok, reason = True, f"every one of the {len(required)} required projects built"
+        build_ok, reason = True, f"all {len(required)} required projects built"
     elif len(built) == len(required) and not skipped:
         build_ok, reason = (
             None,
             (
-                f"the {len(required)} projects that were probed all built, but the scan never "
-                f"reached every declared one ({', '.join(unreachable)}), so the tree is only "
-                f"partly covered"
+                f"all {len(required)} probed projects built, but the scan did not reach every "
+                f"declared project ({', '.join(unreachable)}), so the tree is not fully covered"
             ),
         )
     elif skipped and not intrinsic:
         build_ok, reason = (
             None,
             (
-                f"{len(built)} of {len(required)} required projects built and the clock ran out "
-                f"before {len(skipped)} of them were reached, so there is no verdict to give"
+                f"{len(built)} of {len(required)} required projects built and {len(skipped)} were "
+                f"not reached before the run's time budget was spent, so no verdict is available"
             ),
         )
     elif intrinsic:
         build_ok, reason = (
             False,
             (
-                f"{len(intrinsic)} of the {len(required)} required projects failed for a cause "
-                f"the repository itself owns"
+                f"{len(intrinsic)} of {len(required)} required projects failed with a "
+                f"repository-intrinsic cause"
             ),
         )
     elif limited or discovery["truncated"] or unreachable:
         build_ok, reason = (
             None,
             (
-                f"{len(built)} of {len(required)} required projects built; this runner or a "
-                f"partial scan limited the others, so there is no verdict to give"
+                f"{len(built)} of {len(required)} required projects built and the rest were "
+                f"limited by the runner or by an incomplete scan, so no verdict is available"
             ),
         )
     else:
         build_ok, reason = (
             None,
             (
-                f"{len(built)} of {len(required)} required projects built, and what stopped the "
-                f"rest could not be attributed to either side"
+                f"{len(built)} of {len(required)} required projects built for reasons that could "
+                f"not be attributed"
             ),
         )
 
@@ -1886,7 +1885,7 @@ def _clean_commands(values) -> list[str]:
     return out
 
 
-def _skipped(note: str = "no build was asked for, so every runnability field is unscored") -> dict:
+def _skipped(note: str = "skipped by --no-build; runnability criteria unscored") -> dict:
     """Build the shared shape for a build probe that produced no measurements at all.
 
     Every runnability field is left out of this dict entirely rather than set to `False`, so a
@@ -1904,8 +1903,8 @@ def skipped_budget(seconds_left: float = 0.0) -> dict:
     allow more time, and the two should not read as the same situation.
     """
     return _skipped(
-        f"the run had {int(max(0.0, seconds_left))} seconds left when the build probe's turn "
-        f"came, too few to start it; every runnability measurement is therefore null"
+        f"the run's time budget was spent before the build probe could start, with "
+        f"{int(max(0.0, seconds_left))} seconds left; every runnability measurement is null"
     )
 
 
@@ -2066,19 +2065,19 @@ def _coverage_reason(records: list[dict], aggregate: dict) -> str:
     """Produce the specific sentence for a missing `coverage_pct`; a bare "not measurable" is not
     useful on its own to whoever reads it."""
     if aggregate["tests_status"] == "no_tests":
-        return "nothing here declares a test to instrument"
+        return "the projects declare no tests to instrument"
     if aggregate["tests_status"] == "not_attempted":
         return (
-            "no suite ran, so there was nothing for a reporter to instrument; ask for the "
-            "full build level if coverage is wanted"
+            "the suite was not executed, so there was nothing to instrument; run the probe at "
+            "the full build level for coverage"
         )
     if aggregate["tests_status"] == "tests_did_not_run":
-        return "not one suite got as far as executing, so nothing was instrumented"
+        return "no test suite executed, so there was nothing to instrument"
     for record in records:
         for phase in record["phases"]:
             if phase["phase"] == "coverage" and phase["status"] == "unavailable":
                 return phase["reason_code"]
-    return "no reporter wrote a total this tool could read back"
+    return "no coverage reporter produced a parseable total"
 
 
 def _probe_tree(
@@ -2166,17 +2165,20 @@ def _probe_tree(
                 "build_commands_tried": [],
                 "coverage_pct": None,
                 "build_error_class": ecode,
-                "coverage_unsupported_reason": "there is no build definition here to instrument",
+                "coverage_unsupported_reason": "no build definition was found to instrument",
                 "build_remediation_effort": "unknown",
                 "build_remediation_notes": (
-                    "Nothing in this tree declares how it is built, so there is nothing to "
-                    "install and nothing to run. Declaring it comes before any of the rest."
+                    "No recognised build definition was found, so there is nothing to install or "
+                    "run. Adding one is a prerequisite to any further assessment."
                 ),
                 "run_budget_exhausted": False,
                 "observed_runnability_reason": (
                     None
                     if discovery["no_manifest"]
-                    else "the scan stopped short of some declared root, so nothing ran at all"
+                    else (
+                        "the project scan did not reach every declared root, so nothing was "
+                        "executed"
+                    )
                 ),
             }
         )
@@ -2255,19 +2257,17 @@ def _probe_tree(
     if aggregate["n_budget_skipped"]:
         causes = []
         if out_of_clock:
-            causes.append(f"{out_of_clock} because the run had no time left")
+            causes.append(f"{out_of_clock} when the run's time budget was spent")
         if capped:
-            causes.append(f"{capped} because the cap on how many roots are probed was reached")
+            causes.append(f"{capped} past the limit on how many roots may be probed")
         out["note"] = (
-            f"{aggregate['n_budget_skipped']} of {aggregate['n_required']} project roots went "
-            f"unmeasured, "
-            + " and ".join(causes)
-            + "; what they would have scored is null, not zero"
+            f"{aggregate['n_budget_skipped']} of {aggregate['n_required']} project roots were not "
+            f"measured, " + " and ".join(causes) + "; their measurements are null, not zero"
         )
     elif level != "full":
         out["note"] = (
-            "the dependencies were installed and each runner was asked to enumerate its own "
-            "tests; running those tests is not part of this build level"
+            "dependencies were installed and the test runner was asked to list its "
+            "tests; the suite itself was not executed at this build level"
         )
     result = _finalise(
         out, cls, install_ok, build_ok, discovered, ran, timed_out, aggregate["n_passed"] or 0
@@ -2294,17 +2294,6 @@ def _probe_tree(
 #: the emitted block is a projection of the full result rather than a different measurement,
 #: then dropped on the way out.
 _DETAIL_KEYS = ("build_projects", "build_error_class")
-
-#: Keys the block always carries, even when nothing set them. A reader who cannot tell an absent
-#: key from a null one cannot tell "this did not apply" from "this tool forgot".
-_ALWAYS_PRESENT = (
-    "note",
-    "error",
-    "toolchain",
-    "coverage_method",
-    "coverage_unsupported_reason",
-    "agentic_fallback_reason",
-)
 
 
 def collect(
@@ -2371,8 +2360,6 @@ def collect(
         result["build_level"] = level
         for key in _DETAIL_KEYS:
             result.pop(key, None)
-        for key in _ALWAYS_PRESENT:
-            result.setdefault(key, None)
         return result
     finally:
         for path, mode in restore:

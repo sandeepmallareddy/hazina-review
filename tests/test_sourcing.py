@@ -257,3 +257,57 @@ def test_a_walk_that_runs_out_of_time_gives_no_age_count(repo_builder, monkeypat
     assert out["loc_age_complete"] is False
     assert out["_line_dates_complete"] is False
     assert out["loc_first_party"] is None
+
+
+# --- moved and reformatted lines are new lines ----------------------------------------------
+
+LONG, LATE = "2020-05-01T10:00:00+00:00", "2024-02-01T10:00:00+00:00"
+
+
+def block(prefix, n=10):
+    return "".join(f"{prefix}_value_{i:03d} = compute_something({i:03d})\n" for i in range(n))
+
+
+def blame_days(repo, path="src/app.py"):
+    days, complete = sourcing.blame_line_dates(repo, [path], 60)
+    assert complete
+    return days
+
+
+def test_lines_moved_inside_a_file_are_dated_by_the_move(repo_builder):
+    top, rest = block("moved"), block("kept", 6)
+    repo = repo_builder(
+        {},
+        commits=[
+            {"msg": "write", "files": {"src/app.py": top + rest}, "date": LONG},
+            {"msg": "reorder", "files": {"src/app.py": rest + top}, "date": LATE},
+        ],
+    )
+    # plain `git blame -w`: git sees the 6 moved lines as new, not as the old ones
+    assert blame_days(repo) == Counter({date(2020, 5, 1): 10, date(2024, 2, 1): 6})
+
+
+def sha(repo, rev="HEAD"):
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", rev], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def reformat_repo(repo_builder):
+    old = "".join(f"x{i}='a'\n" for i in range(8))
+    new = "".join(f'x{i} = "a"\n' for i in range(8))
+    repo = repo_builder(
+        {},
+        commits=[
+            {"msg": "write", "files": {"src/app.py": old}, "date": LONG},
+            {"msg": "format", "files": {"src/app.py": new}, "date": LATE},
+        ],
+    )
+    return repo, sha(repo)
+
+
+def test_a_reformatted_line_counts_as_new_even_with_an_ignore_file(repo_builder):
+    repo, formatting = reformat_repo(repo_builder)
+    assert blame_days(repo) == Counter({date(2024, 2, 1): 8})
+    (repo / ".git-blame-ignore-revs").write_text(f"{formatting}\n")
+    assert blame_days(repo) == Counter({date(2024, 2, 1): 8})

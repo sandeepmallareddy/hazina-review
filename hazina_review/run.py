@@ -521,6 +521,21 @@ def _empties_or_none(measurement, found, build, log: support.Log | None) -> list
         return []
 
 
+def mining_document(mined: dict, repo_id: str, mined_at: str) -> dict:
+    """The mining file's content: the lane's block with the identity keys put first, in the
+    documented order; the spread keeps each key where it was first put."""
+    return emit.mining_block(
+        {
+            "repo_id": repo_id,
+            "measurer_version": MEASURER_VERSION,
+            "provider": mined["provider"],
+            "model": mined["model"],
+            "mined_at": mined_at,
+            **mined,
+        }
+    )
+
+
 def _review_one(
     repo: Path,
     name: str,
@@ -626,20 +641,15 @@ def _review_one(
         block, _answer = lanes["census"]
         mined, _mining_answer = lanes["mining"]
         skipped = lanes.get("no_turn")
-        mined = emit.mining_block(
-            {
-                **mined,
-                "repo_id": row["fake_repo_name"],
-                "measurer_version": MEASURER_VERSION,
-                "mined_at": datetime.now(UTC).isoformat(),
-            }
-        )
+        mined = mining_document(mined, row["fake_repo_name"], datetime.now(UTC).isoformat())
         material = emit.material_block(
             {
                 **block,
                 "task_type_counts": {name: mined[name] for name in mining.COUNT_KEYS},
                 # where the time went, in the one prose field the block has for the run itself
-                "census_platform_note": clock.note(),
+                "census_platform_note": "; ".join(
+                    part for part in (block.get("census_platform_note"), clock.note()) if part
+                ),
             }
         )
         row["status"], row["skip_reason"] = review_status(row, material, mined)

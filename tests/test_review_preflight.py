@@ -67,7 +67,9 @@ def _clear_keys(monkeypatch):
 
 
 def test_an_installed_command_passes(monkeypatch):
-    monkeypatch.setattr(registry.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        registry.shutil, "which", lambda name: f"/usr/bin/{name}" if name == FIRST else None
+    )
     result, executable = preflight.check_installed(FIRST)
     assert result.state == preflight.OK and executable == f"/usr/bin/{FIRST}"
 
@@ -467,7 +469,13 @@ def test_a_provider_with_no_pinned_model_needs_one_named(monkeypatch):
 def everything_passes(monkeypatch):
     """Every provider-side seam answering as a working, signed-in, isolated command would."""
     _clear_keys(monkeypatch)
-    monkeypatch.setattr(registry.shutil, "which", lambda name: f"/usr/bin/{name}")
+    # The same module serves every lookup (git, bwrap, ...), so it answers every bare name
+    # and nothing with a Windows suffix.
+    monkeypatch.setattr(
+        registry.shutil,
+        "which",
+        lambda name: None if name.endswith((".exe", ".com")) else f"/usr/bin/{name}",
+    )
     monkeypatch.setattr(
         registry, "help_of", lambda exe, probe=(): "\n".join(registry._known(FIRST).required)
     )

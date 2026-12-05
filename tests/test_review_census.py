@@ -525,8 +525,9 @@ def test_a_lane_that_never_took_its_turn_is_null_everywhere_and_says_why():
     assert block["provider"] == PROVIDERS[0] and block["model"] == "m1"
 
 
-def test_every_block_scored_or_not_names_the_probe_that_made_it():
-    assert census.score({})["probe"] == census.PROBE == "material_census"
+def test_every_block_scored_or_not_names_the_probe_that_made_it(monkeypatch, tmp_path):
+    scored, _, _ = _collect(tmp_path, _answers({"complex_logic": [GOOD]}), monkeypatch)
+    assert scored["probe"] == census.PROBE == "material_census"
     assert census.unscored(PROVIDERS[0], None, "timeout")["probe"] == census.PROBE
 
 
@@ -736,3 +737,61 @@ def test_explicit_empty_assessment_is_measured(monkeypatch, tmp_path):
     raw = {**{name: [] for name in census.CATEGORIES}, "self_contained": 0}
     block, _, _ = _collect(tmp_path, _answers(raw), monkeypatch)
     assert block["scored"] is True and block["n_minable_ideas"] == 0
+
+
+# --- the order of the keys is fixed: same keys and values in another order still show in a diff
+
+
+def test_the_block_of_a_scored_turn_keeps_the_documented_key_order(monkeypatch, tmp_path):
+    raw = {**{name: [] for name in census.CATEGORIES}, "self_contained": 2, "complex_logic": [GOOD]}
+    block, _, _ = _collect(tmp_path, _answers(raw), monkeypatch)
+    scored = census.score(raw)
+    middle = [key for key in scored if key != "probe"]
+    assert list(block) == ["ok", "provider", "model", *middle, "probe", "scored"]
+    assert list(block)[:4] == ["ok", "provider", "model", "themes"]
+    assert list(block)[-3:] == ["what_i_could_not_assess", "probe", "scored"]
+
+
+def test_the_block_of_a_timed_out_turn_keeps_the_documented_key_order(monkeypatch, tmp_path):
+    block, _, _ = _collect(tmp_path, _answers(None, "timeout"), monkeypatch)
+    assert list(block) == [
+        "ok",
+        "provider",
+        "model",
+        "error",
+        "census_failure_kind",
+        "census_retryable",
+        "census_attempts",
+        "census_error_detail",
+        *census.unmeasured(),
+        "timed_out",
+        "probe",
+        "scored",
+        "logic_depth_unavailable_reason",
+    ]
+
+
+def _shim(monkeypatch, path):
+    from hazina_review.providers import ask as ask_module
+
+    monkeypatch.setattr(ask_module, "resolve", lambda provider: path)
+
+
+def test_a_shim_note_follows_the_model_in_a_scored_block(monkeypatch, tmp_path):
+    _shim(monkeypatch, "C:/tools/provider.cmd")
+    block, _, _ = _collect(tmp_path, _answers({"complex_logic": [GOOD]}), monkeypatch)
+    keys = list(block)
+    assert keys[:4] == ["ok", "provider", "model", "census_platform_note"]
+    assert block["census_platform_note"].startswith("the only entry point found")
+
+
+def test_a_shim_note_follows_the_model_in_a_failed_block(monkeypatch, tmp_path):
+    _shim(monkeypatch, "C:/tools/provider.bat")
+    block, _, _ = _collect(tmp_path, _answers(None, "timeout"), monkeypatch)
+    assert list(block)[:4] == ["ok", "provider", "model", "census_platform_note"]
+
+
+def test_no_shim_leaves_the_block_without_the_note(monkeypatch, tmp_path):
+    _shim(monkeypatch, "/usr/bin/provider")
+    block, _, _ = _collect(tmp_path, _answers({"complex_logic": [GOOD]}), monkeypatch)
+    assert "census_platform_note" not in block

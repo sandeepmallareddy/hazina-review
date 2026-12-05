@@ -208,3 +208,36 @@ def test_a_repository_with_no_remote_is_logged_but_not_shown(
     screen = capsys.readouterr()
     assert "pull-request counts" not in screen.out + screen.err
     assert "left empty: pull-request counts (the repository has no remote)" in _log(out)
+
+
+def _values(field):
+    from hazina_scan import schema
+
+    return set(schema._EXTENDED.fields[field].vocabulary)
+
+
+def test_every_reason_the_measurement_can_give_has_a_plain_sentence():
+    for field, said in (
+        ("objects_reason", support._OBJECTS_WHY),
+        ("vuln_audit_reason", support._VULN_WHY),
+        ("public_probe_reason", support._PUBLIC_WHY),
+    ):
+        missing = _values(field) - set(said) - {"disabled_by_flag"}
+        assert not missing, (field, missing)
+
+
+def test_the_new_reasons_read_plainly_and_show_no_raw_code():
+    for reason, field in (
+        ("unsupported_lockfile", "vuln_audit_reason"),
+        ("rate_limited", "public_probe_reason"),
+    ):
+        found = support.empties({"ext_signals": {"extended": {field: reason}}}, [], {})
+        sentence = " ".join(e.why for e in found)
+        assert reason not in sentence and sentence.strip()
+
+
+def test_a_capped_scan_is_information_and_leaves_nothing_empty():
+    assert notes.SENTENCES["objects.scan_capped"][0] == notes.INFO
+    with notes.collecting() as collected:
+        notes.add("objects.scan_capped", 2)
+    assert support.empties({}, collected.items(), {"build_level": "full"}) == []

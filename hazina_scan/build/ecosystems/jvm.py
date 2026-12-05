@@ -59,10 +59,7 @@ def _plan_maven(project, scratch: Path, restore: list) -> dict:
         "test": (base + ["-Dmaven.test.failure.ignore=true", "test"], None),
         "test_junit": ("**/target/surefire-reports/*.xml", "**/target/failsafe-reports/*.xml"),
         "coverage": None,
-        "coverage_reason": (
-            "jacoco only writes a coverage report when the project already applies the plugin "
-            "itself"
-        ),
+        "coverage_reason": ("jacoco is only reported when the project already applies the plugin"),
     }
 
 
@@ -87,10 +84,7 @@ def _plan_gradle(project, scratch: Path, restore: list) -> dict:
         "test": (base + ["--continue", "test"], None),
         "test_junit": ("**/build/test-results/**/*.xml",),
         "coverage": None,
-        "coverage_reason": (
-            "jacoco only writes a coverage report when the project already applies the plugin "
-            "itself"
-        ),
+        "coverage_reason": ("jacoco is only reported when the project already applies the plugin"),
     }
 
 

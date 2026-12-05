@@ -28,7 +28,5 @@ def plan(project, scratch: Path, env: dict, timeout: int, restore: list) -> dict
         "discover": (["dotnet", "test", "--no-build", "--list-tests"], "dotnet_list"),
         "test": (["dotnet", "test", "--no-build", "--nologo"], "dotnet"),
         "coverage": None,
-        "coverage_reason": (
-            "coverlet only reports coverage when the project already references it itself"
-        ),
+        "coverage_reason": ("coverlet is only reported when the project already references it"),
     }

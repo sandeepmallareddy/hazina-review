@@ -98,7 +98,9 @@ has a timeout; a failure leaves the fields `null` with a reason.
    configuration is never loaded. It runs in the operator's own git environment, so their
    git login applies.
 2. One anonymous `GET https://api.github.com/repos/<owner>/<repo>`, only when the remote is a
-   GitHub one. It sends no token and no credential of any kind.
+   GitHub one (`github.com` or `www.github.com`). If GitHub answers with a redirect (a renamed
+   repository), one more `GET` follows it, and only to `https://api.github.com`: so the probe
+   may make two requests. It sends no token and no credential of any kind.
 3. The package manager's audit (`npm`, `pnpm`, `yarn`, `composer`, or `pip-audit`), only after
    a full build check has installed the dependencies. It uses the project's own
    package-manager settings, so a repository's `.npmrc` can point the audit at a host its

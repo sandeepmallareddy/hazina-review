@@ -10,10 +10,10 @@ oversized history and a spent budget all mean "unknown". One budget covers the w
   name). A tool that leaves no such mark is invisible, so the count is a floor.
 - Merged pull requests: distinct numbers found in first-parent merge and squash subjects,
   and in GitLab merge bodies. A fast-forward merge leaves nothing to find.
-- Lines since 2025-02: blame dates each non-empty first-party line. The date says when the
-  line was written, not who wrote it. Shallow clones and single-commit snapshots date every
-  line to one commit, so they are not measured, and a count is given only when blame
-  reached every file.
+- Lines since 2025-02: blame (`-w`) dates each non-empty first-party line. The date says
+  when the line was last changed, not who wrote it.
+  Shallow clones and single-commit snapshots date every line to one commit, so they are not
+  measured, and a count is given only when blame reached every file.
 - Seeded database: data files in seed-like folders or names, plus the seed scripts a few
   frameworks look for by name. Test, fixture and migration paths are left out.
 - Makeup: non-empty source lines in three classes (third-party, generated, everything
@@ -232,7 +232,8 @@ def _blame_file(git: _Git, repo: Path, rel: str) -> Counter[date] | None:
     except OSError:
         return None
     # `HEAD` is named so blame never compares the working tree; `--no-textconv` keeps a
-    # repository's own converter from starting.
+    # repository's own converter from starting. No `-M`, `-C` or ignore-revs file: the line dates
+    # must stay what plain `git blame -w` gives: that is how these fields are defined.
     raw = git(
         "blame", "--line-porcelain", "-w", "--no-textconv", "HEAD", "--", rel,
         cap=BLAME_FILE_SECONDS,

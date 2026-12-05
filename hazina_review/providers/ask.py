@@ -9,7 +9,13 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from hazina_review.providers.registry import PROVIDERS, isolation_flags, provider_env, resolve
+from hazina_review.providers.registry import (
+    PROVIDERS,
+    ProviderUnavailable,
+    isolation_flags,
+    provider_env,
+    resolve,
+)
 from hazina_scan.env import MODEL, run
 
 #: Named to the command as the tools it may use without asking, and a headless turn has nobody
@@ -69,8 +75,10 @@ def build_argv(
     *,
     provider: str = "claude",
     output_path: Path | None = None,
+    prompt_on_stdin: bool = False,
 ) -> list[str]:
-    """Build an argument list without invoking a shell; the second CLI reads prompt on stdin."""
+    """Build an argument list without invoking a shell; the second CLI reads prompt on stdin,
+    and so does the first when `prompt_on_stdin` says its command is a batch file."""
     if provider == "codex":
         if output_path is None or model is None:
             raise ValueError("this provider needs an output path and an explicit model")
@@ -86,7 +94,15 @@ def build_argv(
             str(output_path),
             "-",
         ]
-    argv = [executable, "-p", prompt, "--output-format", "json", "--allowedTools", TOOLS]
+    argv = [
+        executable,
+        "-p",
+        *([] if prompt_on_stdin else [prompt]),
+        "--output-format",
+        "json",
+        "--allowedTools",
+        TOOLS,
+    ]
     argv += tool_surface_flags(provider, TOOLS)
     for d in read_dirs:
         argv += ["--add-dir", str(d)]
@@ -115,6 +131,29 @@ def _widest(text: str, opener: str, closer: str) -> str | None:
     """From the first `opener` to the last `closer`, or None when there is no such span."""
     first, last = text.find(opener), text.rfind(closer)
     return text[first : last + 1] if 0 <= first < last else None
+
+
+#: Recorded in the census block, not raised: a limit of the machine is a fact about the run.
+SHIM_NOTE = (
+    "the only entry point found on this machine is a shell shim, so the instruction is sent on "
+    "standard input rather than on the command line, which that shim would otherwise reparse"
+)
+_BATCH_SUFFIXES = (".cmd", ".bat")
+
+
+def on_shim(executable: str) -> bool:
+    """Whether the command is a batch file, which reads its command line again with its own
+    quoting rules, so a prompt cannot travel on it."""
+    return Path(executable).suffix.lower() in _BATCH_SUFFIXES
+
+
+def shim_note(provider: str) -> str:
+    """`SHIM_NOTE` when the provider's command is a batch file, else nothing. A command that is
+    not there says nothing here; the turn itself reports that."""
+    try:
+        return SHIM_NOTE if on_shim(resolve(provider)) else ""
+    except ProviderUnavailable:
+        return ""
 
 
 def census_answer(stdout: str, provider: str):
@@ -237,6 +276,7 @@ def ask(
     # harmless base, and refused if denied. The home directory is the operator's real one:
     # a command signed in with its own login keeps that login there.
     env = provider_env(provider)
+    on_stdin = provider == "codex" or on_shim(executable)
     output_path = None
     try:
         if provider == "codex":
@@ -252,8 +292,9 @@ def ask(
             flags,
             provider=provider,
             output_path=output_path,
+            prompt_on_stdin=on_stdin,
         )
-        input_kwargs = {"input_text": prompt} if provider == "codex" else {}
+        input_kwargs = {"input_text": prompt} if on_stdin else {}
         proc = run(
             argv,
             domain=MODEL,

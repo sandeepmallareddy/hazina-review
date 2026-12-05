@@ -818,30 +818,25 @@ def resolve(
         if chosen is not None:
             record["used"] = ".".join(str(n) for n in chosen.version)
             record["satisfied"] = True
-            record["note"] = (
-                f"{lane} {record['used']} on this host falls inside the {record['requested']} "
-                f"window the tree declared"
-            )
+            record["note"] = f"the tree asks for {lane} {record['requested']} and this host has it"
             if chosen is not default:
                 _apply(plan, lane, chosen)
-                record["note"] += (
-                    ", so it was picked over the PATH default to stay inside that window"
-                )
+                record["note"] += f", selected {record['used']} over the host default"
         elif present is None:
             record["satisfied"] = False
             record["note"] = (
-                f"the tree declares {lane} {record['requested']} but this host carries no "
-                f"{lane} runtime at all, which is a gap in the runner rather than a fact "
-                f"about the repository"
+                f"the tree asks for {lane} {record['requested']} and no {lane} "
+                f"runtime was found on this host, so this lane is a limit of the "
+                f"runner rather than a property of the repository"
             )
             plan.unsatisfied.append(lane)
         else:
             record["used"] = ".".join(str(n) for n in present.version)
             record["satisfied"] = False
             record["note"] = (
-                f"the tree declares {lane} {record['requested']} and the nearest this host "
-                f"carries is {record['used']}, so a failure downstream in this lane is "
-                f"attributed to the runner rather than to the repository"
+                f"the tree asks for {lane} {record['requested']} and the closest this host offers "
+                f"is {record['used']}, so any failure in this lane belongs to the runner rather "
+                f"than to the repository"
             )
             plan.unsatisfied.append(lane)
             if present is not default:
@@ -913,9 +908,9 @@ def summarise(per_project: list[list[dict]]) -> dict:
             "; ".join(notes[:3])
             if notes
             else (
-                "this host can supply every runtime lane the tree names"
+                "every runtime this tree declares is present on this host"
                 if declared
-                else "no lane appears here because the tree names no runtime version at all"
+                else "the tree declares no runtime version, so nothing was selected for it"
             )
         ),
     }

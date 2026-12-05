@@ -5,9 +5,18 @@ Two of our own signals, so there is nothing to match against; the rules are the 
 - Sizes come from one `cat-file --batch-check` over the whole object store, narrowed to the
   blobs reachable from `HEAD`. Contents come from one `cat-file --batch` that is fed those
   blob ids, so each distinct blob is read once however many commits carry it.
-- A blob is binary when a NUL turns up in its first 8,000 bytes. Binary blobs and blobs over
-  1 MB are measured and never pattern-scanned; a large blob is read only as far as its first
-  8,000 bytes and the rest is discarded as it streams past, so one blob is held at a time.
+- A blob is binary when a NUL turns up in its first 8,000 bytes, unless it starts with a
+  UTF-16 or UTF-32 byte-order mark: that is text, so it is decoded and scanned (it is still
+  counted in the binary weight, as before). Binary blobs are measured and never
+  pattern-scanned. A Git LFS pointer file stands for the binary file it names: it counts as one
+  binary blob of the size it declares.
+- Text over 1 MB is scanned in blocks of 4 MB that overlap by 4,096 bytes, so a token on a block
+  edge is still found and counted once, up to 64 MB of one blob (`SCAN_CAP`). Text past that is
+  never scanned; the run says so in a note (`objects.scan_capped`) and the spec states the limit.
+  One block is held at a time.
+- A JWT-shaped token inside a documentation file (.md, .rst, .txt, .adoc) is an example, not a
+  secret. The path is the one `rev-list --objects` lists first for the blob (it lists each
+  blob once), so identical content kept under two names is judged by the first.
 - A finding is one pattern match. `secret_findings_history` sums every match in each unique
   reachable blob (a blob is read once however many commits carry it); `secret_findings_head`
   sums the same over the blobs in `HEAD`'s tree; `secret_blobs_history` counts the blobs
@@ -20,6 +29,7 @@ Two of our own signals, so there is nothing to match against; the rules are the 
 
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import subprocess
@@ -32,6 +42,12 @@ from typing import Any
 from . import env, notes
 
 SCAN_LIMIT = 1_000_000
+SCAN_CAP = 64_000_000
+_BLOCK = 4_000_000
+_OVERLAP = 4_096
+_DOC_SUFFIXES = (b".md", b".rst", b".txt", b".adoc")
+_LFS_PREFIX = b"version https://git-lfs.github.com/spec/v1\n"
+_LFS_SIZE = re.compile(rb"^size ([0-9]{1,19})$", re.MULTILINE)
 BINARY_SNIFF = 8_000
 CHECK_EVERY = 500
 GIT_SECONDS = 600
@@ -58,14 +74,35 @@ def _bounded(body: bytes) -> re.Pattern[bytes]:
 
 
 SECRET_PATTERNS: tuple[re.Pattern[bytes], ...] = (
-    _bounded(rb"AKIA[0-9A-Z]{16}"),
-    re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?" + b"PRIV" + b"ATE KEY-----"),
+    # AWS's own documentation keys end in EXAMPLE and are not real
+    _bounded(rb"AKIA(?![0-9A-Z]{9}EXAMPLE)[0-9A-Z]{16}"),
+    re.compile(
+        rb"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED|PGP) )?"
+        + b"PRIV"
+        + b"ATE KEY(?: BLOCK)?-----"
+    ),
     _bounded(rb"gh[pousr]_[A-Za-z0-9]{36,}"),
-    _bounded(rb"xox[abprs]-[A-Za-z0-9-]{10,}"),
-    _bounded(rb"sk_" + b"live_[A-Za-z0-9]{24,}"),
+    _bounded(rb"github_pat_[A-Za-z0-9]{20,}_[A-Za-z0-9]{40,}"),
+    # Slack's real shapes (a placeholder like "xoxb-your-bot-token" is not one): ids then secret,
+    # an optional workspace-token version digit, and the older one-id bot token
+    _bounded(
+        rb"xox[abprs]-(?:[0-9]-)?"
+        rb"(?:[0-9]{6,}-[0-9]{6,}-[A-Za-z0-9-]{10,}|[0-9]{8,}-[A-Za-z0-9]{24})"
+    ),
+    _bounded(rb"[rs]k_" + b"live_[A-Za-z0-9]{24,}"),
+    # model-provider keys: the project, service-account, admin and `sk-ant-` shapes, and the
+    # older shape that holds the fixed marker T3BlbkFJ
+    _bounded(rb"sk-(?:proj|svcacct|admin|ant)-[A-Za-z0-9_-]{40,}"),
+    _bounded(rb"sk-[A-Za-z0-9]{20}T3Blb" + b"kFJ[A-Za-z0-9]{20}"),
     _bounded(rb"AIza[0-9A-Za-z_-]{35}"),
-    _bounded(rb"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    # The lookbehind covers the whole body class (`_` and `-` too), so only the first `eyJ` of
+    # a long run can start a match; otherwise every `-eyJ` in it rescans to the end of the run.
+    re.compile(
+        rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+        + _EDGE_AFTER
+    ),
 )
+_JWT = len(SECRET_PATTERNS) - 1
 
 
 #: For each pattern above, in order, the literals one of which any match must contain. A blob
@@ -73,21 +110,39 @@ SECRET_PATTERNS: tuple[re.Pattern[bytes], ...] = (
 #: substring search is far cheaper than a regex that starts a lookbehind at every byte.
 _ANCHORS: tuple[tuple[bytes, ...], ...] = (
     (b"AKIA",),
-    (b"PRIV" + b"ATE KEY-----",),
+    (b"PRIV" + b"ATE KEY",),
     (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"),
+    (b"github_pat_",),
     (b"xox",),
-    (b"sk_" + b"live_",),
+    (b"k_" + b"live_",),
+    (b"sk-",),
+    (b"T3Blb" + b"kFJ",),
     (b"AIza",),
     (b"eyJ",),
 )
 
 
-def count_secrets(content: bytes) -> int:
-    """How many secret-shaped tokens `content` holds, running only the patterns that can match."""
+def count_secrets(
+    content: bytes, *, document: bool = False, after: int = 0, before: int | None = None
+) -> int:
+    """How many secret-shaped tokens `content` holds, running only the patterns that can match.
+
+    `document` is true for a documentation file, where a JWT-shaped token is an example.
+    `after` and `before` keep only matches whose end lies in `after <= end < before`. A
+    block scan uses them so each token is counted by one block: a match that ends exactly at
+    the end of a block that has a successor may be cut short (its lookahead sees the end of
+    the buffer, not the next byte), so the block leaves it to the next one, which sees it whole.
+    """
     total = 0
-    for pattern, anchors in zip(SECRET_PATTERNS, _ANCHORS, strict=True):
+    for index, (pattern, anchors) in enumerate(zip(SECRET_PATTERNS, _ANCHORS, strict=True)):
+        if document and index == _JWT:
+            continue
         if any(anchor in content for anchor in anchors):
-            total += len(pattern.findall(content))
+            if after or before is not None:
+                top = len(content) + 1 if before is None else before
+                total += sum(1 for m in pattern.finditer(content) if after <= m.end() < top)
+            else:
+                total += len(pattern.findall(content))
     return total
 
 
@@ -179,15 +234,20 @@ def _stream(repo: Path, clock: _Clock, *args: str, feed: bool = False):
         raise _Stop("git_failed")
 
 
-def _reachable_ids(repo: Path, clock: _Clock) -> set[bytes]:
-    found: set[bytes] = set()
+def _reachable_ids(repo: Path, clock: _Clock) -> dict[bytes, bool]:
+    """Every object reachable from `HEAD`; true when its listed path is a documentation file."""
+    found: dict[bytes, bool] = {}
     with _stream(repo, clock, "rev-list", "--objects", "HEAD") as (proc, _):
         for line in proc.stdout:
-            found.add(line.split(b" ", 1)[0].strip())
+            oid, _, path = line.rstrip(b"\n").partition(b" ")
+            is_doc = path.lower().endswith(_DOC_SUFFIXES)
+            found.setdefault(oid, is_doc)
     return found
 
 
-def _reachable_blob_sizes(repo: Path, clock: _Clock, reachable: set[bytes]) -> dict[bytes, int]:
+def _reachable_blob_sizes(
+    repo: Path, clock: _Clock, reachable: dict[bytes, bool]
+) -> dict[bytes, int]:
     sizes: dict[bytes, int] = {}
     fmt = "--batch-check=%(objectname) %(objecttype) %(objectsize)"
     with _stream(repo, clock, "cat-file", "--batch-all-objects", fmt, "--unordered") as (proc, _):
@@ -228,9 +288,62 @@ def _skip(stream, count: int) -> None:
         count -= len(chunk)
 
 
-def _read_blobs(repo: Path, clock: _Clock, sizes: dict[bytes, int], head: set[bytes]):
+def _decoder(sniff: bytes):
+    """A decoder for a file that starts with a UTF-16 or UTF-32 byte-order mark, else None."""
+    if sniff.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return codecs.getincrementaldecoder("utf-32")(errors="replace")
+    if sniff.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return codecs.getincrementaldecoder("utf-16")(errors="replace")
+    return None
+
+
+def _lfs_size(content: bytes) -> int | None:
+    """The size a Git LFS pointer file declares, or None when this is not a pointer."""
+    if len(content) > 1_024 or not content.startswith(_LFS_PREFIX):
+        return None
+    found = _LFS_SIZE.search(content)
+    declared = int(found.group(1)) if found else None
+    # git-lfs sizes are 64-bit: a larger number is a malformed pointer, taken as text
+    return declared if declared is not None and declared <= 2**63 - 1 else None
+
+
+def _scan_large(stream, clock: _Clock, size: int, sniff: bytes, document: bool) -> tuple[int, bool]:
+    """Scan one large text blob in overlapping blocks; return (findings, was_capped).
+
+    Reads the whole blob and its trailing newline, so the stream is left at the next object.
+    """
+    decoder = _decoder(sniff)
+    limit = min(size, SCAN_CAP)
+    found, tail, read, block = 0, b"", 0, sniff
+    while True:
+        read += len(block)
+        text = decoder.decode(block).encode("utf-8", "replace") if decoder else block
+        window = tail + text
+        last = read >= limit
+        found += count_secrets(
+            window,
+            document=document,
+            after=len(tail),
+            before=None if last else len(window),
+        )
+        tail = window[-_OVERLAP:]
+        if last:
+            break
+        if clock.left() <= 0:
+            raise _Stop("budget")
+        block = stream.read(min(_BLOCK, limit - read))
+        if not block:
+            raise _Stop
+    _skip(stream, size - read + 1)
+    return found, size > limit
+
+
+def _read_blobs(
+    repo: Path, clock: _Clock, sizes: dict[bytes, int], head: set[bytes], docs: set[bytes]
+):
     ids = list(sizes)
     tally = dict.fromkeys(_KEYS[:6], 0)
+    capped = 0
     with _stream(repo, clock, "cat-file", "--batch", feed=True) as (proc, _):
         feeder = threading.Thread(target=_feed, args=(proc.stdin, ids), daemon=True)
         feeder.start()
@@ -242,32 +355,48 @@ def _read_blobs(repo: Path, clock: _Clock, sizes: dict[bytes, int], head: set[by
                 if len(header) != 3 or header[0] != oid:
                     raise _Stop
                 size = int(header[2])
+                document = oid in docs
                 if size > SCAN_LIMIT:
-                    sniff = proc.stdout.read(BINARY_SNIFF)
-                    _skip(proc.stdout, size - len(sniff) + 1)
-                    content = sniff
+                    content = proc.stdout.read(BINARY_SNIFF)
                 else:
                     content = proc.stdout.read(size + 1)[:size]
                 if len(content) < min(size, BINARY_SNIFF):
                     raise _Stop
-                if b"\0" in content[:BINARY_SNIFF]:
+                decoder = _decoder(content[:BINARY_SNIFF])
+                declared = _lfs_size(content) if size <= 1_024 else None
+                has_nul = b"\0" in content[:BINARY_SNIFF]
+                if declared is not None or has_nul:
+                    weight = size if declared is None else declared
                     tally["binary_blobs_history"] += 1
-                    tally["binary_bytes_history"] += size
+                    tally["binary_bytes_history"] += weight
                     if oid in head:
-                        tally["binary_bytes_head"] += size
-                elif size <= SCAN_LIMIT:
-                    found = count_secrets(content)
-                    if found:
-                        tally["secret_blobs_history"] += 1
-                        tally["secret_findings_history"] += found
-                        if oid in head:
-                            tally["secret_findings_head"] += found
+                        tally["binary_bytes_head"] += weight
+                if declared is not None or (has_nul and decoder is None):
+                    if size > SCAN_LIMIT:
+                        _skip(proc.stdout, size - len(content) + 1)
+                    del content
+                    continue
+                if size > SCAN_LIMIT:
+                    found, was_capped = _scan_large(proc.stdout, clock, size, content, document)
+                    capped += was_capped
+                elif decoder is not None:
+                    text = decoder.decode(content).encode("utf-8", "replace")
+                    found = count_secrets(text, document=document)
+                else:
+                    found = count_secrets(content, document=document)
+                if found:
+                    tally["secret_blobs_history"] += 1
+                    tally["secret_findings_history"] += found
+                    if oid in head:
+                        tally["secret_findings_head"] += found
                 del content
         except BaseException:
             proc.kill()
             raise
         finally:
             feeder.join(timeout=5)
+    if capped:
+        notes.add("objects.scan_capped", capped)
     return tally
 
 
@@ -297,9 +426,10 @@ def collect(repo: Path, budget: float) -> dict[str, Any]:
     try:
         reachable = _reachable_ids(repo, clock)
         sizes = _reachable_blob_sizes(repo, clock, reachable)
+        docs = {oid for oid in sizes if reachable[oid]}
         del reachable
         head = _head_blob_ids(repo, clock)
-        tally = _read_blobs(repo, clock, sizes, head)
+        tally = _read_blobs(repo, clock, sizes, head, docs)
     except _Stop as stop:
         notes.add("objects.stopped")
         return _empty(stop.reason)

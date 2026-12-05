@@ -811,7 +811,8 @@ _EXTENDED = Object(
         "public_on_host": BOOL,
         "fork_of_public": BOOL,
         "public_probe_reason": Enum(
-            "public probe reason", {"unreachable", "disabled_by_flag", "not_github"}
+            "public probe reason",
+            {"unreachable", "disabled_by_flag", "not_github", "rate_limited"},
         ),
         "secret_findings_head": NUMBER,
         "secret_findings_history": NUMBER,
@@ -853,6 +854,7 @@ _EXTENDED = Object(
                 "no_lockfile",
                 "not_installed",
                 "tool_missing",
+                "unsupported_lockfile",
             },
         ),
     }

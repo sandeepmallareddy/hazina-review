@@ -379,7 +379,7 @@ def test_summarise_everything_satisfied():
     summary = runtime.summarise(per_project)
     assert summary["runtime_lanes_unsatisfied"] == []
     assert summary["runtime_resolution_note"] == (
-        "this host can supply every runtime lane the tree names"
+        "every runtime this tree declares is present on this host"
     )
 
 

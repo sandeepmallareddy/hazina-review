@@ -38,5 +38,5 @@ def plan(project, scratch: Path, env: dict, timeout: int, restore: list) -> dict
         "discover": ([str(phpunit), "--list-tests"], "phpunit_list"),
         "test": ([str(phpunit), "--do-not-cache-result"], "phpunit"),
         "coverage": None,
-        "coverage_reason": "no PHP coverage driver is assumed to be installed on this host",
+        "coverage_reason": "no PHP coverage driver is assumed to be installed",
     }

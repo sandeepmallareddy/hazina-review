@@ -364,3 +364,33 @@ def test_git_and_the_help_probe_decode_utf_8_under_the_c_locale(tmp_path):
     # git re-encodes to UTF-8 on output, so a Latin-1 message arrives as UTF-8 too.
     assert seen["log"] == ["café latin one", "café utf8"]
     assert seen["help"] == "café --safe-mode"
+
+
+def _folder_with(tmp_path, folder, filename):
+    here = tmp_path / folder
+    here.mkdir()
+    (here / filename).write_text("#!/bin/sh\n", encoding="utf-8")
+    (here / filename).chmod(0o755)
+    return here
+
+
+def test_a_native_exe_later_on_the_path_beats_a_batch_shim_earlier_on_it(monkeypatch, tmp_path):
+    early = _folder_with(tmp_path, "early", f"{FIRST}.cmd")
+    late = _folder_with(tmp_path, "late", f"{FIRST}.exe")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(early), str(late)]))
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    assert registry.resolve(FIRST) == str(late / f"{FIRST}.exe")
+
+
+def test_each_name_is_tried_across_the_whole_path_in_a_fixed_order(monkeypatch, tmp_path):
+    early = _folder_with(tmp_path, "early", FIRST)
+    late = _folder_with(tmp_path, "late", f"{FIRST}.com")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(early), str(late)]))
+    assert registry.resolve(FIRST) == str(late / f"{FIRST}.com")
+    assert registry._lookup_names(SECOND) == (f"{SECOND}.exe", SECOND)
+
+
+def test_a_plain_command_is_found_as_before(monkeypatch, tmp_path):
+    only = _folder_with(tmp_path, "bin", FIRST)
+    monkeypatch.setenv("PATH", str(only))
+    assert registry.resolve(FIRST) == str(only / FIRST)

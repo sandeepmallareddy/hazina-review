@@ -472,47 +472,225 @@ DEP_FRAMEWORKS: frozenset[str] = (
 
 FRAMEWORKS: frozenset[str] = frozenset(name for _, name in FRAMEWORK_MARKERS) | DEP_FRAMEWORKS
 
-#: Frameworks that mean a user-facing layer exists. Spelled the way the tree detector spells
-#: them, with the plain names alongside the ones it can emit under a longer label.
-CLIENT_FRAMEWORKS: tuple[str, ...] = (
-    "React",
-    "Vue",
-    "Vue CLI",
-    "Nuxt",
-    "Angular",
-    "Svelte",
-    "SvelteKit",
-    "Next.js",
-    "Remix",
-    "Gatsby",
-    "Flutter",
-    "Flutter/Dart",
-    "React Native",
-    "SwiftUI/iOS",
-    "Android",
+#: How deep the application-layer reader looks for manifests and marker files: at most this
+#: many folders between the repository root and the file. Four reaches `apps/mobile/android/app/`
+#: and `src/App/Platforms/Android/`, the usual nested monorepo and mobile shapes, and keeps a
+#: deeply nested sample or fixture from deciding what the whole repository is.
+LAYER_MAX_DEPTH = 4
+
+#: Folders below the root that are documentation, samples, demos, end-to-end or benchmark
+#: projects, matched on the lower-cased folder name. A docs site or a sample server is not the
+#: project's own client or server. A folder whose name starts with `template-` (the starter
+#: templates a scaffolding tool ships) is skipped too.
+LAYER_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "docs",
+        "doc",
+        "documentation",
+        "example",
+        "examples",
+        "_examples",
+        "sample",
+        "samples",
+        "demo",
+        "demos",
+        "playground",
+        "playgrounds",
+        "e2e",
+        "cypress",
+        "bench",
+        "benches",
+        "benchmark",
+        "benchmarks",
+    }
+)
+LAYER_SKIP_DIR_PREFIX = "template-"
+#: A folder is also skipped when any whole word in its name (split on anything that is not a
+#: letter or digit) is one of these: `watchOS Example`, `api-docs`, `ssr-testing`, but not
+#: `contest` or `latest`.
+LAYER_SKIP_WORDS: frozenset[str] = LAYER_SKIP_DIRS | {"test", "tests", "testing"}
+
+#: Most folders with a manifest, and most build or project files, the reader opens. A bigger
+#: monorepo is read up to here, shallowest first.
+LAYER_MAX_MANIFEST_FOLDERS = 400
+LAYER_MAX_TEXT_FILES = 400
+
+#: The layers a rule gives. "both" is a full-stack framework.
+CLIENT, SERVER, BOTH = ("client",), ("server",), ("client", "server")
+
+#: (ecosystem, dependency name, label, layers). The names are what `layers.folder_dependencies`
+#: returns for one folder: lower case, `_` as `-`. A Go module also matches
+#: with a version suffix (`.../echo/v4`). Only a declared dependency counts, never prose.
+LAYER_DEPENDENCIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    # npm: servers
+    ("npm", "express", "Express", SERVER),
+    ("npm", "fastify", "Fastify", SERVER),
+    ("npm", "koa", "Koa", SERVER),
+    ("npm", "@nestjs/core", "NestJS", SERVER),
+    ("npm", "@hapi/hapi", "hapi", SERVER),
+    ("npm", "hapi", "hapi", SERVER),
+    ("npm", "@apollo/server", "Apollo Server", SERVER),
+    ("npm", "apollo-server", "Apollo Server", SERVER),
+    ("npm", "apollo-server-express", "Apollo Server", SERVER),
+    ("npm", "hono", "Hono", SERVER),
+    ("npm", "elysia", "Elysia", SERVER),
+    # npm: user-facing
+    ("npm", "react", "React", CLIENT),
+    ("npm", "vue", "Vue", CLIENT),
+    ("npm", "svelte", "Svelte", CLIENT),
+    ("npm", "@angular/core", "Angular", CLIENT),
+    ("npm", "solid-js", "Solid", CLIENT),
+    ("npm", "preact", "Preact", CLIENT),
+    ("npm", "react-native", "React Native", CLIENT),
+    ("npm", "expo", "Expo", CLIENT),
+    ("npm", "electron", "Electron", CLIENT),
+    ("npm", "@tauri-apps/api", "Tauri", CLIENT),
+    ("npm", "@tauri-apps/cli", "Tauri", CLIENT),
+    ("npm", "astro", "Astro", CLIENT),
+    ("npm", "@builder.io/qwik", "Qwik", CLIENT),
+    ("npm", "lit", "Lit", CLIENT),
+    ("npm", "ember-source", "Ember", CLIENT),
+    ("npm", "@ionic/core", "Ionic", CLIENT),
+    ("npm", "@ionic/react", "Ionic", CLIENT),
+    ("npm", "@ionic/angular", "Ionic", CLIENT),
+    ("npm", "@ionic/vue", "Ionic", CLIENT),
+    ("npm", "@capacitor/core", "Capacitor", CLIENT),
+    ("npm", "@nativescript/core", "NativeScript", CLIENT),
+    ("npm", "gatsby", "Gatsby", CLIENT),
+    # npm: full-stack, both layers in one framework
+    ("npm", "next", "Next.js", BOTH),
+    ("npm", "nuxt", "Nuxt", BOTH),
+    ("npm", "@sveltejs/kit", "SvelteKit", BOTH),
+    ("npm", "@remix-run/node", "Remix", BOTH),
+    ("npm", "@remix-run/serve", "Remix", BOTH),
+    ("npm", "@remix-run/react", "Remix", BOTH),
+    # Python
+    ("pypi", "django", "Django", SERVER),
+    ("pypi", "flask", "Flask", SERVER),
+    ("pypi", "fastapi", "FastAPI", SERVER),
+    ("pypi", "starlette", "Starlette", SERVER),
+    ("pypi", "tornado", "Tornado", SERVER),
+    ("pypi", "aiohttp", "aiohttp", SERVER),
+    ("pypi", "pyramid", "Pyramid", SERVER),
+    ("pypi", "sanic", "Sanic", SERVER),
+    ("pypi", "litestar", "Litestar", SERVER),
+    ("pypi", "falcon", "Falcon", SERVER),
+    ("pypi", "bottle", "Bottle", SERVER),
+    # Ruby, PHP
+    ("gem", "rails", "Rails", SERVER),
+    ("gem", "sinatra", "Sinatra", SERVER),
+    ("composer", "laravel/framework", "Laravel", SERVER),
+    ("composer", "symfony/framework-bundle", "Symfony", SERVER),
+    ("composer", "symfony/symfony", "Symfony", SERVER),
+    ("composer", "slim/slim", "Slim", SERVER),
+    ("composer", "codeigniter4/framework", "CodeIgniter", SERVER),
+    ("composer", "cakephp/cakephp", "CakePHP", SERVER),
+    ("composer", "yiisoft/yii2", "Yii", SERVER),
+    # Go
+    ("go", "github.com/gin-gonic/gin", "Gin", SERVER),
+    ("go", "github.com/labstack/echo", "Echo", SERVER),
+    ("go", "github.com/gofiber/fiber", "Fiber", SERVER),
+    ("go", "github.com/go-chi/chi", "chi", SERVER),
+    ("go", "github.com/gorilla/mux", "gorilla/mux", SERVER),
+    # Rust
+    ("cargo", "actix-web", "Actix Web", SERVER),
+    ("cargo", "axum", "Axum", SERVER),
+    ("cargo", "rocket", "Rocket", SERVER),
+    ("cargo", "warp", "Warp", SERVER),
+    ("cargo", "tauri", "Tauri", CLIENT),
 )
 
-#: Frameworks that mean a server-side layer exists, spelled as the detector spells them.
-SERVER_FRAMEWORKS: tuple[str, ...] = (
-    "Express",
-    "NestJS",
-    "Fastify",
-    "Hono",
-    "Koa",
-    "Elysia",
-    "Django",
-    "Flask",
-    "FastAPI",
-    "WSGI (Flask/Django)",
-    "ASGI (FastAPI/Django Channels)",
-    "Rails",
-    "Laravel",
-    "Spring",
-    "ASP.NET",
-    "Gin",
-    "Echo",
-    "Fiber",
-    "Phoenix",
+#: (manifest file name or ".suffix", pattern in its text, label, layers). For the build
+#: files whose dependencies are not a plain list the tree module reads. A pattern names a
+#: group, a plugin or a package id, so a sentence in a comment does not trigger it.
+LAYER_MANIFEST_TEXT: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    *(
+        (name, pattern, label, layers)
+        for name in ("pom.xml", "build.gradle", "build.gradle.kts", "libs.versions.toml")
+        for pattern, label, layers in (
+            (r"org\.springframework\.boot", "Spring Boot", SERVER),
+            (r"ktor-server|io\.ktor\.plugin", "Ktor", SERVER),
+            (r"io\.micronaut", "Micronaut", SERVER),
+            (r"io\.quarkus", "Quarkus", SERVER),
+            (r"spring-webmvc|spring-webflux", "Spring MVC", SERVER),
+            (r"vertx-web(?!-client)", "Vert.x Web", SERVER),
+            (r"io\.javalin", "Javalin", SERVER),
+            (r"io\.dropwizard(?!\.metrics)", "Dropwizard", SERVER),
+            (r"org\.jetbrains\.compose", "Compose Multiplatform", CLIENT),
+            (r"org\.openjfx", "JavaFX", CLIENT),
+            (r"com\.android\.application", "Android", CLIENT),
+        )
+    ),
+    # .NET: only the web SDK or the ASP.NET Core shared framework is a server. Other
+    # Microsoft.AspNetCore packages (SignalR client, Blazor WebAssembly) run in a client.
+    (
+        ".csproj",
+        r"Microsoft\.NET\.Sdk\.Web(?![\w.])|Include=\"Microsoft\.AspNetCore\.App\"",
+        "ASP.NET Core",
+        SERVER,
+    ),
+    (
+        ".csproj",
+        r"Microsoft\.NET\.Sdk\.BlazorWebAssembly|Microsoft\.AspNetCore\.Components\.WebAssembly",
+        "Blazor WebAssembly",
+        CLIENT,
+    ),
+    (".csproj", r"<UseMaui>\s*true", ".NET MAUI", CLIENT),
+    (".csproj", r"<UseWPF>\s*true", "WPF", CLIENT),
+    (".csproj", r"<UseWindowsForms>\s*true", "Windows Forms", CLIENT),
+    (".csproj", r"<PackageReference\s+Include=\"Avalonia\"", "Avalonia", CLIENT),
+    ("Package.swift", r"github\.com/vapor/vapor", "Vapor", SERVER),
+    ("mix.exs", r"\{\s*:phoenix\s*,", "Phoenix", SERVER),
+    ("pubspec.yaml", r"(?m)^[ \t]+sdk:[ \t]*flutter\b", "Flutter", CLIENT),
+    (
+        "Info.plist",
+        r"UIApplicationSceneManifest|UILaunchStoryboardName|UIMainStoryboardFile",
+        "SwiftUI/iOS",
+        CLIENT,
+    ),
+    # An Xcode project is a client only when it builds an application, not a library.
+    ("project.pbxproj", r"com\.apple\.product-type\.application", "SwiftUI/iOS", CLIENT),
+    *(
+        (
+            f"astro.config.{ext}",
+            r"output\s*:\s*['\"](?:server|hybrid)['\"]",
+            "Astro (server output)",
+            SERVER,
+        )
+        for ext in ("mjs", "ts", "js")
+    ),
+)
+
+#: (file name, label, layers). A file that exists to configure one framework or platform.
+LAYER_MARKER_FILES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("AndroidManifest.xml", "Android", CLIENT),
+    ("tauri.conf.json", "Tauri", CLIENT),
+    ("manage.py", "Django", SERVER),
+    ("angular.json", "Angular", CLIENT),
+    *((f"next.config.{ext}", "Next.js", BOTH) for ext in ("js", "mjs", "cjs", "ts")),
+    *((f"nuxt.config.{ext}", "Nuxt", BOTH) for ext in ("js", "mjs", "ts")),
+    *((f"remix.config.{ext}", "Remix", BOTH) for ext in ("js", "mjs", "cjs", "ts")),
+)
+
+#: Every framework or platform name that gives a user-facing layer, and every one that gives
+#: a server-side layer, from the rules above. A test checks that each can really be detected.
+CLIENT_FRAMEWORKS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *(label for _, _, label, layers in LAYER_DEPENDENCIES if "client" in layers),
+            *(label for _, _, label, layers in LAYER_MANIFEST_TEXT if "client" in layers),
+            *(label for _, label, layers in LAYER_MARKER_FILES if "client" in layers),
+        )
+    )
+)
+SERVER_FRAMEWORKS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *(label for _, _, label, layers in LAYER_DEPENDENCIES if "server" in layers),
+            *(label for _, _, label, layers in LAYER_MANIFEST_TEXT if "server" in layers),
+            *(label for _, label, layers in LAYER_MARKER_FILES if "server" in layers),
+        )
+    )
 )
 
 #: The meta-frameworks that already imply React. When one of them is present, a `react`

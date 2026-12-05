@@ -111,9 +111,7 @@ def real_ssh(monkeypatch):
 
 
 @pytest.mark.parametrize("setting", SETTINGS)
-def test_the_trap_fires_when_the_reference_style_call_is_made(
-    armed_repo, tmp_path, real_ssh, setting
-):
+def test_the_trap_fires_when_a_plain_git_call_is_made(armed_repo, tmp_path, real_ssh, setting):
     # `git -C repo ls-remote origin`, as a plain git call runs it, in the same environment
     # the probe tests run in: each trap must fire, or the next test proves nothing.
     repo, _ = armed_repo

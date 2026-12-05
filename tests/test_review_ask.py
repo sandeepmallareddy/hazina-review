@@ -99,7 +99,7 @@ def test_a_command_that_is_missing_or_cannot_be_isolated_stops_the_run(
 
 def test_an_old_command_stops_the_run_through_the_real_registry(monkeypatch, tmp_path):
     started = []
-    monkeypatch.setattr(registry.shutil, "which", lambda p: f"/usr/bin/{p}")
+    monkeypatch.setattr(registry.shutil, "which", lambda p: f"/usr/bin/{p}" if p == FIRST else None)
     monkeypatch.setattr(registry, "_help_text", lambda *a: "--version --help")
     monkeypatch.setattr(ask_mod, "run", lambda *a, **k: started.append(a))
     with pytest.raises(registry.ProviderNotIsolated):
@@ -355,3 +355,33 @@ def test_a_failed_turn_with_an_empty_stderr_says_why_from_the_envelope():
     assert ask_mod.refusal(FIRST, envelope) == "Your plan has run out."
     assert ask_mod.refusal(FIRST, "  plain words ") == "plain words"
     assert ask_mod.refusal(FIRST, None) == ""
+
+
+def test_a_batch_file_command_is_given_the_prompt_on_standard_input(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, _done(""))
+    monkeypatch.setattr(ask_mod, "resolve", lambda p: f"C:/tools/{p}.CMD")
+    monkeypatch.setattr(ask_mod, "isolation_flags", lambda p, e: list(registry._known(p).isolation))
+    ask_mod.ask(FIRST, "m", "the prompt", tmp_path, [], timeout=5)
+    assert seen["input_text"] == "the prompt"
+    assert "the prompt" not in seen["argv"] and seen["argv"][1] == "-p"
+    for flag in ("--safe-mode", "--restricted", "--tools"):
+        assert flag in seen["argv"]
+
+
+def test_any_other_command_is_given_the_prompt_in_its_arguments(monkeypatch, tmp_path):
+    seen = _capture(monkeypatch, _done(""))
+    ask_mod.ask(FIRST, "m", "the prompt", tmp_path, [], timeout=5)
+    assert "input_text" not in seen and seen["argv"][2] == "the prompt"
+
+
+def test_the_shim_note_is_said_only_for_a_batch_file_command(monkeypatch):
+    monkeypatch.setattr(ask_mod, "resolve", lambda p: f"C:/tools/{p}.bat")
+    assert ask_mod.shim_note(FIRST) == ask_mod.SHIM_NOTE
+    monkeypatch.setattr(ask_mod, "resolve", lambda p: f"/usr/bin/{p}")
+    assert ask_mod.shim_note(FIRST) == ""
+
+    def missing(provider):
+        raise registry.ProviderUnavailable("gone")
+
+    monkeypatch.setattr(ask_mod, "resolve", missing)
+    assert ask_mod.shim_note(FIRST) == ""

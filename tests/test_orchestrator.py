@@ -2,6 +2,7 @@ import csv
 import json
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -166,7 +167,7 @@ def test_a_full_attempt_that_runs_out_is_finished_at_the_cheaper_level(
     block = measurement["ext_signals"]["build"]
     assert block["build_level"] == "discover"
     assert block["build_level_requested"] == "full"
-    assert "cheaper level" in block["build_level_fallback_reason"]
+    assert "discover level" in block["build_level_fallback_reason"]
     assert block["run_budget_exhausted"] is True
     assert row["build_ok"] is None
     # Both calls together stayed inside the reserve they were given.
@@ -479,10 +480,11 @@ def test_the_extended_block_has_every_declared_field(py_repo):
     assert len(block["root_commit_digests"]) == 1
 
 
-def test_go_test_files_alone_do_not_make_a_server(repo_builder):
-    repo = repo_builder({"go.mod": "module x\n", "a_test.go": "package x\n"})
+def test_a_go_program_is_not_a_server_but_a_go_web_framework_is(repo_builder):
+    repo = repo_builder({"go.mod": "module x\n", "main.go": "package main\n"})
     assert _extended(repo)["has_server"] is False
-    repo2 = repo_builder({"go.mod": "module x\n", "a.go": "package x\n"}, name="two")
+    gin = "module x\nrequire github.com/gin-gonic/gin v1.9.1\n"
+    repo2 = repo_builder({"go.mod": gin, "main.go": "package main\n"}, name="two")
     assert _extended(repo2)["has_server"] is True
 
 
@@ -570,3 +572,66 @@ def test_public_status_asks_when_there_is_time(monkeypatch, tmp_path):
     assert orc._public_status(tmp_path, "acme/widget", True, orc.Deadline(600)) == {
         "public_on_host": True
     }
+
+
+def test_ext_signals_keep_the_documented_key_order(fake_ecosystems, repo_builder):
+    repo = _buildable(repo_builder, {"install": "ok", "build": "ok", "discover": "collect3"})
+    _, measurement = orc.measure(repo, build_level="discover", timeout_build=30, build_budget=120)
+    assert list(measurement["ext_signals"]) == [
+        "structure",
+        "history",
+        "build",
+        "authenticity",
+        "sourcing",
+        "extended",
+    ]
+
+
+# --- the sentence a full run that stalled leaves behind -----------------------------------------
+
+
+def _stalled_full_run(monkeypatch, *, probe_budget, deadline_seconds):
+    """`build_lane` at the full level, the full attempt having run out of clock with nothing
+    measured. Returns the block and the budget the discover retry was given, if it ran."""
+    calls = []
+
+    def collect(repo, level, budget_seconds, **kwargs):
+        calls.append((level, budget_seconds))
+        if level == "full":
+            return {"run_budget_exhausted": True, "observed_runnability": None}
+        return {"build_level": "discover"}
+
+    monkeypatch.setattr(orc.build_probe, "collect", collect)
+    block = orc.build_lane(
+        Path("unused"),
+        "full",
+        probe_budget,
+        timeout_build=30,
+        max_projects=4,
+        full_attempt_seconds=200,
+        deadline=orc.Deadline(deadline_seconds),
+        say=lambda _line: None,
+    )
+    retried = [seconds for level, seconds in calls if level == "discover"]
+    return block, (retried[0] if retried else None)
+
+
+def test_a_stalled_full_run_with_no_budget_left_says_so_in_the_fixed_words(monkeypatch):
+    block, retried = _stalled_full_run(monkeypatch, probe_budget=1000, deadline_seconds=0)
+    assert retried is None
+    assert block["build_level_fallback_reason"] == (
+        "the full run did not finish inside its 200 second share of the build budget, and too "
+        "little of the budget remained to complete the measurement at the discover level; the "
+        "executed indices are null with a reason, never a low band"
+    )
+
+
+def test_a_stalled_full_run_finished_at_discover_says_so_in_the_fixed_words(monkeypatch):
+    block, left = _stalled_full_run(monkeypatch, probe_budget=1000, deadline_seconds=5000)
+    assert left is not None
+    assert block["build_level_fallback_reason"] == (
+        "the full run did not finish inside its 200 second share of the build budget, so the "
+        f"measurement was completed at the discover level with the {left} seconds that "
+        "remained; dependencies, the build and test enumeration are executed facts, the suite "
+        "was not run, and the full-level index is unscored with a reason rather than scored low"
+    )

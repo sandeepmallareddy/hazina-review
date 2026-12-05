@@ -31,7 +31,7 @@ def plan(project, scratch: Path, env: dict, timeout: int, restore: list) -> dict
         "test": (["cargo", "test", "--no-fail-fast"], "cargo"),
         "coverage": None,
         "coverage_reason": (
-            "cargo ships no line-coverage reporter of its own, and a third-party one such as "
-            "cargo-llvm-cov is not assumed to be installed on the host running the probe"
+            "cargo ships no line-coverage reporter and cargo-llvm-cov is not assumed to be "
+            "installed"
         ),
     }

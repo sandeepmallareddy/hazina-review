@@ -164,11 +164,14 @@ def test_a_project_that_passes_every_phase_reports_four_executed_terms(fake_ecos
     assert block["timed_out"] is False
     assert block["coverage_pct"] == 87.5
     assert block["coverage_method"] == "coverage.py via pytest-cov"
-    assert block["coverage_unsupported_reason"] is None
+    assert "coverage_unsupported_reason" not in block
     assert block["observed_runnability"] == 4
     assert block["observed_runnability_reason"] is None
     assert block["discover_runnability"] == 3
     assert block["build_remediation_effort"] == "none"
+    assert block["build_remediation_notes"] == (
+        "The project builds and its dependencies resolve as checked in."
+    )
     assert block["run_budget_exhausted"] is False
     assert block["build_level"] == "full"
 
@@ -294,7 +297,7 @@ def test_an_unreachable_index_leaves_the_build_verdict_null(fake_ecosystems, tmp
     assert block["observed_runnability"] is None
     # An absent build verdict is reported before anything is said about the suite: an index
     # summing a term that was never observed is the failure this whole branch exists to avoid.
-    assert "never actually observed" in block["observed_runnability_reason"]
+    assert "never observed" in block["observed_runnability_reason"]
     assert block["discover_runnability"] is None
     assert block["repo_intrinsic_failure"] is False
 
@@ -373,7 +376,7 @@ def test_eleven_hanging_roots_return_inside_the_budget_with_the_rest_unmeasured(
     assert block["build_ok"] is None
     assert block["observed_runnability"] is None
     assert block["discover_runnability"] is None
-    assert "unmeasured" in block["note"]
+    assert "not measured" in block["note"]
     assert "null, not zero" in block["note"]
 
 
@@ -448,12 +451,9 @@ def test_an_artefact_directory_the_repository_ships_is_left_alone(fake_ecosystem
 EXPECTED_KEYS = {
     "probe",
     "ok",
-    "error",
-    "note",
     "build_level",
     "run_budget_exhausted",
     "build_probe_mode",
-    "agentic_fallback_reason",
     "toolchain",
     "build_attempted",
     "build_commands_tried",
@@ -468,8 +468,6 @@ EXPECTED_KEYS = {
     "repo_intrinsic_failure",
     "timed_out",
     "coverage_pct",
-    "coverage_method",
-    "coverage_unsupported_reason",
     "build_remediation_effort",
     "build_remediation_notes",
     "runtime_lanes_declared",
@@ -488,6 +486,20 @@ EXPECTED_KEYS = {
     "tests_failed",
     "test_pass_rate",
     "build_host_os",
+}
+
+
+#: Keys written only on the paths that set them, as the documented shape has it:
+#: a key the path does not set is absent, never null (`note` is set only
+#: when projects were skipped or the level is not full, `error` and `agentic_fallback_reason`
+#: only on paths this tool does not have, `coverage_method` and `coverage_unsupported_reason`
+#: are the two arms of one if/else on `coverage_pct`).
+CONDITIONAL_KEYS = {
+    "note",
+    "error",
+    "agentic_fallback_reason",
+    "coverage_method",
+    "coverage_unsupported_reason",
 }
 
 
@@ -511,13 +523,16 @@ def test_the_emitted_key_set_is_exactly_the_declared_one(monkeypatch, tmp_path, 
         },
     )
     block = probe.collect(tmp_path, level=level, timeout=30, budget_seconds=120)
-    assert set(block) == EXPECTED_KEYS
+    assert not CONDITIONAL_KEYS & EXPECTED_KEYS
+    # Full level has a coverage figure and no note; discover has a note and no figure.
+    extra = {"coverage_method"} if level == "full" else {"note", "coverage_unsupported_reason"}
+    assert set(block) == EXPECTED_KEYS | extra
 
 
 def test_an_empty_tree_reports_no_build_definition(tmp_path):
     block = probe.collect(tmp_path, level="full", budget_seconds=60)
     # Nothing was probed, so the host and test-count fields are left out.
-    assert set(block) == EXPECTED_KEYS - {
+    assert set(block) == (EXPECTED_KEYS | {"coverage_unsupported_reason"}) - {
         "tests_collected",
         "tests_passed",
         "tests_failed",
@@ -555,7 +570,7 @@ def test_the_probe_names_itself_and_the_mode_it_ran_in(fake_ecosystems, tmp_path
     assert block["build_probe_mode"] == "deterministic"
     # Only an agentic run names a model: a deterministic one has no field to leave null.
     assert "build_probe_model" not in block
-    assert block["agentic_fallback_reason"] is None
+    assert "agentic_fallback_reason" not in block
     assert block["ok"] is True
 
 

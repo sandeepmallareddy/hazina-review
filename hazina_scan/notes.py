@@ -68,6 +68,10 @@ SENTENCES: dict[str, tuple[str, str]] = {
         PROBLEM,
         "The pass over stored objects stopped early, so no object counts are reported.",
     ),
+    "objects.scan_capped": (
+        INFO,
+        "{count} text file(s) were over 64 MB, so only their first 64 MB were scanned for secrets.",
+    ),
     "extended.reader_failed": (
         PROBLEM,
         "An extra reader failed ({kind}), so its fields stay empty.",

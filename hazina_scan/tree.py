@@ -196,9 +196,42 @@ def jvm_dotnet_loc_share(loc_by_language: dict[str, int], total_loc: int) -> flo
     return round(family / total_loc, 4)
 
 
-def analyze_languages(
-    all_files: list[tuple[Path, str]], outside_tests: set[str] | None = None
-) -> dict:
+_NAME_WORDS = re.compile(r"[^a-z0-9]+")
+
+
+def _is_layer_path(rel_path: str) -> bool:
+    """Whether a file can tell the application-layer reader something about the project.
+
+    Left out: files more than `vocab.LAYER_MAX_DEPTH` folders below the root; anything under a
+    vendored or generated folder (`vocab.IDENTITY_SKIP_DIRS`, and every dot-folder); and, below
+    the root, documentation, sample, demo, playground, end-to-end and benchmark folders
+    (any whole word of the folder name in `vocab.LAYER_SKIP_WORDS`), folders named `template-*`,
+    and test and fixture paths. A React package under `node_modules/` or a docs site under
+    `docs/` is not this project's client.
+    """
+    parts = rel_path.split("/")
+    folders = parts[:-1]
+    if len(folders) > vocab.LAYER_MAX_DEPTH:
+        return False
+    if any(
+        f in vocab.IDENTITY_SKIP_DIRS
+        or f.startswith(".")
+        or f.lower().startswith(vocab.LAYER_SKIP_DIR_PREFIX)
+        or not vocab.LAYER_SKIP_WORDS.isdisjoint(_NAME_WORDS.split(f.lower()))
+        for f in folders
+    ):
+        return False
+    # The root's own files always count; tests and fixtures below it do not.
+    return not folders or not (is_test_file(rel_path) or is_fixture_file(rel_path))
+
+
+def layer_paths(all_files) -> list[str]:
+    """The relative paths of `all_files` that `layers.detect` can use: a short list to hand
+    over instead of every path in the repository."""
+    return [rel for _, rel in all_files if _is_layer_path(rel)]
+
+
+def analyze_languages(all_files: list[tuple[Path, str]]) -> dict:
     """Lines and file counts per language, over code files that nobody generated.
 
     A file counts towards its language even when it is empty, because an empty
@@ -206,23 +239,17 @@ def analyze_languages(
     about it. The primary language is simply the one with the most lines, and the
     secondary languages are the next three -- no threshold, because a share small enough
     to argue about is already visible in `loc_by_language`.
-
-    `outside_tests`, when given, is filled with the languages that have at least one counted
-    file outside test code. It is the walk's side note for a later reader and does not
-    change the returned block.
     """
     loc_by_lang: dict[str, int] = defaultdict(int)
     file_count_by_lang: dict[str, int] = defaultdict(int)
 
-    for abs_path, rel_path in all_files:
+    for abs_path, _ in all_files:
         ext = abs_path.suffix.lower()
         if not is_code_file(abs_path):
             continue
         if is_generated(abs_path):
             continue
         lang = vocab.LANGUAGE_BY_EXT.get(ext, "Other")
-        if outside_tests is not None and not is_test_file(rel_path):
-            outside_tests.add(lang)
         loc_by_lang[lang] += count_lines(abs_path)
         file_count_by_lang[lang] += 1
 
@@ -1970,16 +1997,17 @@ def _fold_iac_into_languages(languages: dict, iac: dict) -> dict:
 def collect(repo: Path, top_files: int = 10) -> dict:
     """Everything this module measures about a checkout, as one block."""
     block = collect_with_languages(repo, top_files)
-    block.pop("_languages_outside_tests")
+    block.pop("_layer_paths")
     return block
 
 
 def collect_with_languages(repo: Path, top_files: int = 10) -> dict:
-    """`collect`, plus the private `_languages_outside_tests` key (a sorted list).
+    """`collect`, plus the private `_layer_paths` key (a list of relative paths).
 
-    That key names the languages with a counted file outside test code. It comes from the
-    same walk, and the orchestrator removes it before the block is validated, so it never
-    reaches the output. `collect` drops it, which keeps its keys the documented ones.
+    That key is the part of the file list the application-layer reader needs (shallow, and
+    outside vendored, test and sample folders). It comes from the same walk, and the
+    orchestrator removes it before the block is validated, so it never reaches the output.
+    `collect` drops it, which keeps its keys the documented ones.
 
     Everything this module measures about a checkout, as one block.
 
@@ -1990,8 +2018,7 @@ def collect_with_languages(repo: Path, top_files: int = 10) -> dict:
     root = Path(repo).resolve()
     all_files = walk_source_files(root)
 
-    outside_tests: set[str] = set()
-    languages = analyze_languages(all_files, outside_tests)
+    languages = analyze_languages(all_files)
     iac = analyze_iac(all_files, root)
     # Working state, not an output: the sized infrastructure files go into the size
     # distribution and then the key is gone, so no path reaches the block.
@@ -2025,7 +2052,7 @@ def collect_with_languages(repo: Path, top_files: int = 10) -> dict:
     return {
         # Private: read by `extended.from_tree` and removed by the orchestrator before the
         # block is validated, so it never reaches the measurement.
-        "_languages_outside_tests": sorted(outside_tests),
+        "_layer_paths": layer_paths(all_files),
         "schema_version": "1.0",
         "repo_path": str(root),
         "repo_name": root.name,
