@@ -106,18 +106,18 @@ The AI tool's use is billed to that account: a subscription's usage limits, or A
 ## 2. Install
 
 ```bash
-pipx install git+https://github.com/sandeepmallareddy/hazina-review.git@v0.2.0
+pipx install git+https://github.com/sandeepmallareddy/hazina-review.git@v0.2.1
 ```
 
 Or download the `.whl` file from the
 [latest release](https://github.com/sandeepmallareddy/hazina-review/releases/latest) and run
-`pipx install ./hazina_review-0.2.0-py3-none-any.whl`.
+`pipx install ./hazina_review-0.2.1-py3-none-any.whl`.
 
 Already have an earlier version? Replace it:
 
 ```bash
-pipx install --force git+https://github.com/sandeepmallareddy/hazina-review.git@v0.2.0
-hazina-review --version      # should print 0.2.0
+pipx install --force git+https://github.com/sandeepmallareddy/hazina-review.git@v0.2.1
+hazina-review --version      # should print 0.2.1
 ```
 
 ## 3. Check your computer
@@ -221,14 +221,16 @@ resumed; `3` the tool itself crashed.
   - **History-based counts:** a shallow clone (`git clone --depth ...`) leaves them empty or
     low. Clone the full history.
 - **Secrets in history:** the tool counts likely secrets (keys, tokens) across the whole
-  history. Only the count goes in the zip, never the secret or where it is.
-- **Windows** is not tested. Use macOS, Linux, or WSL on Windows.
+  history of the checked-out branch. Only the count goes in the zip, never the secret or where it is.
+- **Windows** is not tested. Use macOS, Linux, or WSL on Windows. On WSL, install the AI tool
+  inside WSL; if `which -a claude.exe` finds a Windows copy, the tool may pick that one and
+  fail. Run it with the Windows folders taken off `PATH` for that session.
 
 ## If you sent results from an earlier version
 
-They stay valid; there is no need to run them again. Version 0.2.0 measures more, and every
-file it writes names the repository (earlier versions named it in `measurement.json` only). If
-you run 0.2.0 on a repository you already sent, we keep both: the newer result is shown, the
+They stay valid; there is no need to run them again. Versions 0.2.0 and later measure more, and
+every file they write names the repository (earlier versions named it in `measurement.json`
+only). If you run a newer version on a repository you already sent, we keep both: the newer result is shown, the
 older one stays in that repository's history. Results from different versions can be sent in
 the same email.
 
