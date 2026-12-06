@@ -4,7 +4,7 @@ hazina-review measures how much substantial engineering work your repositories h
 on your computer, uses your own AI account (Claude or Codex) to read the code, and gives you
 one zip to send to Hazina Labs.
 
-Nothing leaves your computer until you send the zip yourself.
+Nothing is sent to Hazina Labs until you email the zip yourself.
 
 Questions: **[partners@hazinalabs.com](mailto:partners@hazinalabs.com)**
 
@@ -50,8 +50,6 @@ Install:
 curl -fsSL https://claude.ai/install.sh | bash      # macOS or Linux
 brew install --cask claude-code                     # or, on macOS with Homebrew
 ```
-
-On Windows (PowerShell): `irm https://claude.ai/install.ps1 | iex`
 
 Sign in:
 
@@ -163,7 +161,8 @@ At the end it prints the zip to send:
 Zip to send: /home/you/hazina-review-out.zip
 ```
 
-Then email the zip to **[partners@hazinalabs.com](mailto:partners@hazinalabs.com)**.
+Then email the zip to **[partners@hazinalabs.com](mailto:partners@hazinalabs.com)**. Send it once
+your NDA with us is signed.
 
 ## If it stops
 

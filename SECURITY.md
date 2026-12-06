@@ -31,9 +31,9 @@ The deterministic measurement reads the working tree, not the snapshot. It reads
 when it is a regular file, not a symbolic link, whose resolved path is inside the repository,
 and it never enters a linked directory, so a link to a file elsewhere or to a FIFO is skipped.
 
-The selected provider must advertise its required flags before a review begins. The default's
+The selected provider must advertise its required flags before a review begins. The default provider's
 restricted mode removes command and web tools and limits its file tools to the prepared
-directories. The second command runs in read-only mode with approval escalation disabled, but its
+directories. The other provider runs in read-only mode with approval escalation disabled, but its
 general command tool and wider read access remain: it can inspect other local files
 readable by the operator. Both
 integrations ignore repository instructions and avoid local session persistence. Only
@@ -68,7 +68,7 @@ Raw answers and evidence paths are not kept once the run ends. An earlier versio
 in `DETAIL.local.md` in each repository's folder and `INDEX.local.txt` beside the folders; when
 an output directory is reused, the run removes those files before it writes anything and prints
 one line for each. Only a regular file with exactly that name, in exactly that place, is
-removed, and only when it is recognisably an earlier review's: a `DETAIL.local.md` whose folder
+removed, and only when it is recognizably an earlier review's: a `DETAIL.local.md` whose folder
 also holds that run's `measurement.json` and `codebase_repos.json` as regular files, and an
 `INDEX.local.txt` whose first line is the header the earlier version wrote and whose listed
 folders still there are all such folders. Any other file by those names is left in place with a one-line
@@ -78,7 +78,7 @@ generated zip.
 
 Failed sessions and answers with no readable JSON produce null counts, not measured zeros.
 A readable answer is scored as it stands: a category the model left out counts as zero. A
-throttled or dropped census session is retried, up to three attempts, each billed to the
+throttled or dropped first AI session (the census) is retried, up to three attempts, each billed to the
 operator's account. When a session fails, the shareable block carries its failure kind and a
 short excerpt of what the provider command printed, masked like model prose and emptied if it
 still names anything.

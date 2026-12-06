@@ -111,8 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the run with exit code 3, and writes `hazina-review-crash.txt` when no log was opened.
 - The repository's real name (`owner/repo` from the `origin` remote, else the folder name) is
   in `real_repo_name` in `codebase_repos.json` and `.csv`, and the closing line names it. The
-  anonymity wording is gone from the documents. A bare folder name is only a label; the
-  quality inbox keys a repository on `owner/repo`.
+  anonymity wording is gone from the documents. A bare folder name is only a label;
+  `owner/repo` is the reliable key.
 - Build fields: `tests_collected`, `tests_passed`, `tests_failed`, `test_pass_rate` and
   `build_host_os`. More languages and file kinds are recognised. Model calls run with a fixed
   tool list.
