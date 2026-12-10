@@ -229,13 +229,11 @@ resumed; `3` the tool itself crashed.
   inside WSL; if `which -a claude.exe` finds a Windows copy, the tool may pick that one and
   fail. Run it with the Windows folders taken off `PATH` for that session.
 
-## If you sent results from an earlier version
+## If you ran an earlier version
 
-They stay valid; there is no need to run them again. Versions 0.2.0 and later measure more, and
-every file they write names the repository (earlier versions named it in `measurement.json`
-only). If you run a newer version on a repository you already sent, we keep both: the newer result is shown, the
-older one stays in that repository's history. Results from different versions can be sent in
-the same email.
+Run version 0.2.0 or later only. If you ran an older version (0.1.x), install the latest
+version (see [Install](#2-install)), run it again on those repositories and send the new
+results.
 
 ## Options
 

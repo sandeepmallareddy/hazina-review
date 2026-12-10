@@ -362,7 +362,7 @@ def check_uncommitted(raw: Path) -> Result | None:
         f"{REPO} {path.name}",
         WARNING,
         f"{path} has uncommitted changes, and the build check may overwrite them.",
-        "Commit or stash them first, or run on a throwaway copy, or pass --no-build.",
+        "Commit or stash them first, or run on a throwaway copy.",
     )
 
 
@@ -461,7 +461,7 @@ def check_disk(out: Path, build_level: str) -> list[Result]:
                     WARNING,
                     f"{_gb(free)} is free in the temporary folder, and the build check "
                     "installs dependencies there.",
-                    "Free some space, or pass --build discover or --no-build.",
+                    "Free some space, or pass --build discover.",
                 )
             )
         else:
@@ -492,7 +492,7 @@ def check_memory() -> Result:
             MEMORY,
             WARNING,
             f"{_gb(available)} of memory is free, which is little for a build.",
-            "Close other programs, or pass --no-build.",
+            "Close other programs, or pass --build discover.",
         )
     return Result(MEMORY, OK, f"{_gb(available)} is free.")
 
@@ -966,7 +966,9 @@ def run_checks(
     results.extend(_guarded(NETWORK, check_network, good, remote_probe))
     results.extend(_guarded(TOOLS, check_tools, good, build_level, remote_probe))
     if building:
-        results.append(Result(BUILD, WARNING, BUILD_WARNING, "Pass --no-build to leave it out."))
+        results.append(
+            Result(BUILD, WARNING, BUILD_WARNING, "Use a fresh clone, not the folder you work in.")
+        )
     else:
         results.append(Result(BUILD, WARNING, NO_BUILD_WARNING, NO_BUILD_FIX))
     if not model_check:
