@@ -136,6 +136,10 @@ git clone <your-repository-url> ~/hazina/my-repo
 hazina-review ~/hazina/my-repo
 ```
 
+> **Do not skip the build check.** Without build and test results, your repositories are
+> valued much lower. Leave out `--no-build` unless a project truly cannot be built on your
+> computer.
+
 Several repositories, one after another:
 
 ```bash
@@ -240,7 +244,7 @@ the same email.
 | `--all DIR` | Review every git repository directly inside `DIR`. |
 | `--out DIR` | Where to put the results (default `./hazina-review-out`). |
 | `--build discover` | Install and build, list the tests but do not run them. Faster than the default (`full`). |
-| `--no-build` | Skip the install, build and tests. Fastest, but those results are left empty. |
+| `--no-build` | Skip the install, build and tests. Not recommended: those results are left empty, and that severely lowers the value of your repositories. |
 | `--no-remote-probe` | Make no network calls of its own: no `git ls-remote`, no GitHub lookup, no dependency audit. Use it for a repository you do not trust. |
 | `--provider codex` | Use Codex instead of Claude. |
 | `--model ID` | Use a different model. Defaults: `claude-opus-5` for Claude, `gpt-6-sol` for Codex. |

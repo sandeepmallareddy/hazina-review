@@ -495,6 +495,7 @@ def test_every_check_passes_in_order(everything_passes, py_repo, tmp_path):
         preflight.OUTPUT,
         f"{preflight.DISK} (output)",
         preflight.MEMORY,
+        preflight.BUILD,
         preflight.MODEL,
     ]
     assert preflight.passed(results)
@@ -515,6 +516,7 @@ def test_skipping_the_model_check_skips_only_that_check(everything_passes, py_re
         preflight.OK,
         preflight.OK,
         preflight.OK,
+        preflight.WARNING,  # the build check is skipped (build_level "none")
     ]
     assert results[-1].name == preflight.MODEL and results[-1].state == preflight.SKIPPED
     assert "limit" in results[-1].says

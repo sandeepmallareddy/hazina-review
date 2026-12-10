@@ -479,10 +479,16 @@ def test_the_checklist_warns_that_the_build_changes_the_checkout(tmp_path, py_re
         "changes the checkout. Run it on a throwaway copy."
     )
     assert preflight.passed(results)
-    quiet = preflight.run_checks(
+    skipped = preflight.run_checks(
         PROVIDER, None, [py_repo], tmp_path / "o", model_check=False, build_level="none"
     )
-    assert not [r for r in quiet if r.name == preflight.BUILD]
+    warned = [r for r in skipped if r.name == preflight.BUILD]
+    assert [r.state for r in warned] == [preflight.WARNING]
+    assert warned[0].says == (
+        "The build check is skipped. The build and test results stay empty, and that severely "
+        "lowers the value of your repositories."
+    )
+    assert preflight.passed(skipped)
 
 
 def test_the_uncommitted_check_sees_staged_edits_and_unusual_names(tmp_path):

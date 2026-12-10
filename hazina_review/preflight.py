@@ -69,6 +69,11 @@ BUILD_WARNING = (
     "The build check runs each repository's own install, build and test commands and changes "
     "the checkout. Run it on a throwaway copy."
 )
+NO_BUILD_WARNING = (
+    "The build check is skipped. The build and test results stay empty, and that severely "
+    "lowers the value of your repositories."
+)
+NO_BUILD_FIX = "Leave out --no-build unless a project truly cannot be built on this computer."
 
 #: Ubuntu 23.10 and later set this to 1, which stops an unconfined program such as the
 #: second command's bundled bubblewrap from using the user namespaces its sandbox needs.
@@ -935,7 +940,8 @@ def run_checks(
     """Every check, in order. The paid one is started only when everything before it passed.
 
     A run that builds is warned, once, that the build check changes the checkout, and once
-    for each repository whose uncommitted changes it may overwrite. Neither stops the run.
+    for each repository whose uncommitted changes it may overwrite. A run that skips the
+    build is warned, once, that its results are worth much less. None of these stops the run.
     """
     building = build_level != "none"
     results = provider_checks(provider)
@@ -961,6 +967,8 @@ def run_checks(
     results.extend(_guarded(TOOLS, check_tools, good, build_level, remote_probe))
     if building:
         results.append(Result(BUILD, WARNING, BUILD_WARNING, "Pass --no-build to leave it out."))
+    else:
+        results.append(Result(BUILD, WARNING, NO_BUILD_WARNING, NO_BUILD_FIX))
     if not model_check:
         results.append(
             _skipped(

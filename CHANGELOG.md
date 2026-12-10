@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A run with `--no-build` (or `--build none`) now shows a warning in the checks before it
+  starts: the build and test results stay empty, and that severely lowers the value of the
+  repositories. The run still goes ahead. The README asks the same, in "Run" and in the
+  `--no-build` option.
+
 - Build block (`ext_signals.build`): the fixed sentences are reworded (runtime notes, remediation
   notes, coverage reasons, aggregate reasons, the index reason, the observed-runnability reason,
   the `--no-build` and budget notes and both build-level fallback reasons). No count, level or
